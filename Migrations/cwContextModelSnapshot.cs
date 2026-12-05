@@ -100,6 +100,49 @@ namespace cw.Migrations
                     b.HasIndex("ExpiresAt");
 
                     b.ToTable("Files", (string)null);
+
+                    b.HasData(
+                        new
+                        {
+                            Id = 1,
+                            Code = "demo01",
+                            CreatedAt = new DateTime(2026, 12, 1, 0, 0, 0, 0, DateTimeKind.Utc),
+                            DownloadCount = 3,
+                            IsDeleted = false,
+                            IsImage = true,
+                            MimeType = "image/png",
+                            OriginalFileName = "anh-mau.png",
+                            SizeBytes = 204800L,
+                            StoragePath = "uploads/anh-mau.png"
+                        },
+                        new
+                        {
+                            Id = 2,
+                            Code = "demo02",
+                            CreatedAt = new DateTime(2026, 11, 1, 0, 0, 0, 0, DateTimeKind.Utc),
+                            DownloadCount = 12,
+                            ExpiresAt = new DateTime(2026, 11, 8, 0, 0, 0, 0, DateTimeKind.Utc),
+                            IsDeleted = false,
+                            IsImage = false,
+                            MimeType = "application/pdf",
+                            OriginalFileName = "tai-lieu.pdf",
+                            SizeBytes = 1048576L,
+                            StoragePath = "uploads/tai-lieu.pdf"
+                        },
+                        new
+                        {
+                            Id = 3,
+                            Code = "demo03",
+                            CreatedAt = new DateTime(2026, 11, 25, 0, 0, 0, 0, DateTimeKind.Utc),
+                            DownloadCount = 5,
+                            IsDeleted = false,
+                            IsImage = false,
+                            MaxDownloads = 5,
+                            MimeType = "application/zip",
+                            OriginalFileName = "ban-ve.zip",
+                            SizeBytes = 5242880L,
+                            StoragePath = "uploads/ban-ve.zip"
+                        });
                 });
 #pragma warning restore 612, 618
         }
