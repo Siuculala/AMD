@@ -1,0 +1,25 @@
+@host = https://localhost:7162
+
+### Lấy danh sách
+GET {{host}}/api/SharedFiles
+Accept: application/json
+
+### Tạo file mới
+POST {{host}}/api/SharedFiles
+Content-Type: application/json
+
+{
+  "code": "demo01",
+  "originalFileName": "sample.png",
+  "mimeType": "image/png",
+  "sizeBytes": 204800,
+  "storagePath": "uploads/sample.png",
+  "isImage": true,
+  "createdAt": "2026-12-01T00:00:00",
+  "downloadCount": 0,
+  "isDeleted": false
+}
+
+### Lấy theo Id
+GET {{host}}/api/SharedFiles/1
+Accept: application/json
