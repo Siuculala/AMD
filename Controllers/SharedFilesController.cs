@@ -11,7 +11,7 @@ namespace cw.Controllers
     [ApiController]
     public class SharedFilesController : ControllerBase
     {
-        private const long MaxFileSizeBytes = 25 * 1024 * 1024; // จำกัดขนาดไฟล์ 25 MB
+        private const long MaxFileSizeBytes = 25 * 1024 * 1024; // limit 25 MB
         private const string CodeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
 
         private readonly cwContext _context;
@@ -23,7 +23,7 @@ namespace cw.Controllers
             _env = env;
         }
 
-        // 1. GET /files (History — บังคับส่ง X-Owner-Token)
+        // 1. GET /files (History — restrict to send X-Owner-Token)
         [HttpGet]
         public async Task<ActionResult<IEnumerable<FileResponseDto>>> GetHistory(
             [FromHeader(Name = "X-Owner-Token")] string? ownerToken)
@@ -51,7 +51,7 @@ namespace cw.Controllers
             return FileResponseDto.FromEntity(file);
         }
 
-        // 3. POST /files/upload (Upload ไฟล์จริงแบบ multipart/form-data)
+        // 3. POST /files/upload (Upload multipart/form-data)
         [HttpPost("upload")]
         [Consumes("multipart/form-data")]
         public async Task<ActionResult<FileResponseDto>> Upload(
@@ -84,7 +84,7 @@ namespace cw.Controllers
             if (normalizedToken != null && normalizedToken.Length > 100)
                 return BadRequest(new { message = "X-Owner-Token cannot exceed 100 characters." });
 
-            // จัดการชื่อไฟล์และชนิดไฟล์ให้ปลอดภัยตามขนาดคอลัมน์ DB
+
             var originalFileName = Path.GetFileName(file.FileName);
             if (string.IsNullOrWhiteSpace(originalFileName)) originalFileName = "unnamed";
             if (originalFileName.Length > 255) originalFileName = originalFileName[..255];
@@ -96,7 +96,6 @@ namespace cw.Controllers
 
             var isImage = mimeType.StartsWith("image/", StringComparison.OrdinalIgnoreCase);
 
-            // สุ่มชื่อไฟล์บนดิสก์ (กันชื่อซ้ำ/กันแอบใส่ ../) และสร้างโฟลเดอร์ wwwroot/uploads ถ้ายังไม่มี
             var uploadsFolder = Path.Combine(GetWebRootPath(), "uploads");
             Directory.CreateDirectory(uploadsFolder);
 
@@ -115,7 +114,7 @@ namespace cw.Controllers
                 OriginalFileName = originalFileName,
                 MimeType = mimeType,
                 SizeBytes = file.Length,
-                StoragePath = $"uploads/{savedFileName}", // ไม่มี wwwroot/ และใช้ / เพื่อให้รันบน Linux/Docker ได้
+                StoragePath = $"uploads/{savedFileName}", 
                 IsImage = isImage,
                 CreatedAt = DateTime.UtcNow,
                 ExpiresAt = expiresAtUtc,
@@ -133,7 +132,6 @@ namespace cw.Controllers
             }
             catch
             {
-                // ถ้าเซฟลง DB พัง ให้ลบไฟล์ขยะที่เพิ่งเขียนลงดิสก์ทิ้งด้วย
                 if (System.IO.File.Exists(fullPath))
                     System.IO.File.Delete(fullPath);
                 throw;
@@ -143,15 +141,15 @@ namespace cw.Controllers
             return CreatedAtAction(nameof(GetByCode), new { code = sharedFile.Code }, dto);
         }
 
-        // 4. GET /files/{code}/preview (ดูตัวอย่างเฉพาะรูปภาพ — ไม่บวก DownloadCount)
+        // 4. GET /files/{code}/preview preview
         [HttpGet("{code}/preview")]
         public async Task<IActionResult> Preview(string code)
         {
-            // ด่าน 1: เช็กว่าไฟล์ยังมีอยู่ ไม่หมดอายุ และไม่ครบโควตา
+            // check if file still exist, expired yet and didn't max the quota
             var file = await FindActiveFileAsync(code);
             if (file == null) return NotFound();
 
-            // ด่าน 2: อนุญาตเฉพาะรูปภาพเท่านั้น
+            // allow only picture
             if (!file.IsImage)
                 return StatusCode(StatusCodes.Status415UnsupportedMediaType,
                     new { message = "Preview is only supported for image files." });
@@ -159,11 +157,10 @@ namespace cw.Controllers
             var fullPath = Path.Combine(GetWebRootPath(), file.StoragePath);
             if (!System.IO.File.Exists(fullPath)) return NotFound();
 
-            // ส่งแค่ 2 ตัวแปร (ไม่มีชื่อไฟล์ต่อท้าย) = บอก Browser ให้เปิดโชว์บนหน้าเว็บเลย
             return PhysicalFile(fullPath, file.MimeType);
         }
-
-        // 5. GET /files/{code}/download (ดาวน์โหลดจริง — บวก DownloadCount)
+        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+        // 5. GET /files/{code}/download + DownloadCount
         [HttpGet("{code}/download")]
         public async Task<IActionResult> Download(string code)
         {
@@ -173,15 +170,14 @@ namespace cw.Controllers
             var fullPath = Path.Combine(GetWebRootPath(), file.StoragePath);
             if (!System.IO.File.Exists(fullPath)) return NotFound();
 
-            // เช็กว่าไฟล์บนดิสก์มีอยู่จริงก่อน ค่อยบวกยอดดาวน์โหลด
+            // check if file's exist the increase downloaded
             file.DownloadCount++;
             await _context.SaveChangesAsync();
 
-            // ใส่ชื่อไฟล์เดิมเป็นตัวแปรที่ 3 = บังคับให้ Browser โหลดลงเครื่องด้วยชื่อเดิม
             return PhysicalFile(fullPath, file.MimeType, file.OriginalFileName);
         }
 
-        // 6. DELETE /files/{code} (Soft Delete — เช็ก X-Owner-Token)
+        // 6. DELETE /files/{code} (Soft Delete — check X-Owner-Token)
         [HttpDelete("{code}")]
         public async Task<IActionResult> Delete(
             string code,
@@ -199,13 +195,20 @@ namespace cw.Controllers
                     new { message = "Invalid or missing X-Owner-Token." });
             }
 
+            var fullPath = Path.Combine(GetWebRootPath(), file.StoragePath);
+            if (System.IO.File.Exists(fullPath))
+            {
+                System.IO.File.Delete(fullPath);
+            }
+
+
             file.IsDeleted = true;
             await _context.SaveChangesAsync();
 
             return NoContent();
         }
 
-        // เก็บ POST /files เดิมไว้ให้ชุดเทส cw.http ของ Hùng (201 / 409) ยังรันได้
+        // store POST /files old for test cw.http of Hùng (201 / 409) still working
         [HttpPost]
         public async Task<ActionResult<FileResponseDto>> Create(SharedFile sharedfile)
         {
@@ -231,7 +234,7 @@ namespace cw.Controllers
             return CreatedAtAction(nameof(GetByCode), new { code = sharedfile.Code }, FileResponseDto.FromEntity(sharedfile));
         }
 
-        // --- Helper Methods (ฟังก์ชันช่วยภายใน ไม่ใช่ Endpoint) ---
+        // --- Helper Methods  ---
 
         private string GetWebRootPath()
         {

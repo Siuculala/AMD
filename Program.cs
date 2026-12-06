@@ -8,14 +8,15 @@ var connectionString = builder.Configuration.GetConnectionString("cwContext")
 
 builder.Services.AddDbContext<cwContext>(options => options.UseSqlServer(connectionString));
 
-// 1. ตั้งกฎ CORS อนุญาตให้เว็บ React (localhost:5173) ยิงเข้ามาได้
+// 1. rules CORS allow web to React (localhost:5173) get in
 builder.Services.AddCors(options =>
 {
     options.AddPolicy("AllowFrontend", policy =>
     {
         policy.WithOrigins("http://localhost:5173")
               .AllowAnyHeader()
-              .AllowAnyMethod();
+              .AllowAnyMethod()
+              .WithExposedHeaders("Content-Disposition");
     });
 });
 
@@ -25,7 +26,7 @@ builder.Services.AddHostedService<ExpiredFileCleanupService>();
 
 var app = builder.Build();
 
-// 2. เปิดหน้า Swagger UI (ใช้เฉพาะตอน Dev)
+// open swagger UI
 if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
@@ -35,10 +36,9 @@ if (app.Environment.IsDevelopment())
     });
 }
 
-app.UseHttpsRedirection();
-
-// 3. เปิดสวิตช์ใช้งาน CORS (ต้องวางก่อน UseAuthorization และ MapControllers)
 app.UseCors("AllowFrontend");
+
+app.UseHttpsRedirection();
 
 app.UseAuthorization();
 
