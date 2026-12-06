@@ -13,11 +13,13 @@ import {
 } from "lucide-react";
 
 import {
-    getMockFile,
-    consumeMockDownload
-} from "../mocks/mockFileStorage";
+    getFileMetadata,
+    previewFile,
+    downloadFile
+} from "../services/fileService";
 
 import { formatFileSize } from "../utils/fileValidation";
+import { getApiErrorMessage } from "../utils/apiError";
 
 const IMAGE_TYPES = [
     "image/jpeg",
@@ -26,20 +28,32 @@ const IMAGE_TYPES = [
     "image/webp"
 ];
 
+function parseServerDate(value) {
+    if (typeof value === "string") {
+        const hasTimezone = /(?:Z|[+-]\d{2}:\d{2})$/i.test(value);
+
+        return new Date(
+            hasTimezone ? value : `${value}Z`
+        );
+    }
+
+    return new Date(value);
+}
+
 function getFileStatus(record) {
     if (!record) {
         return "missing";
     }
 
     if (
-        record.expiresAt !== null &&
-        Date.now() >= record.expiresAt
+        record.expiresAt != null &&
+        Date.now() >= parseServerDate(record.expiresAt).getTime()
     ) {
         return "expired";
     }
 
     if (
-        record.maxDownloads !== null &&
+        record.maxDownloads != null &&
         record.downloadCount >= record.maxDownloads
     ) {
         return "limit";
@@ -48,9 +62,18 @@ function getFileStatus(record) {
     return "available";
 }
 
+function isPreviewable(record) {
+    return record.isImage &&
+        IMAGE_TYPES.includes(record.mimeType);
+}
+
 function DownloadPage() {
     const { code } = useParams();
 
+    return <DownloadContent key={code} code={code} />;
+}
+
+function DownloadContent({ code }) {
     const [result, setResult] = useState(null);
     const [isDownloading, setIsDownloading] = useState(false);
     const [error, setError] = useState("");
@@ -61,7 +84,7 @@ function DownloadPage() {
 
         async function loadFile() {
             try {
-                const record = await getMockFile(code);
+                const record = await getFileMetadata(code);
 
                 if (!active) {
                     return;
@@ -69,25 +92,43 @@ function DownloadPage() {
 
                 const status = getFileStatus(record);
 
-                if (status === "available") {
-                    objectUrl = URL.createObjectURL(
-                        record.file
-                    );
-                }
+                if (
+                    status === "available" &&
+                    isPreviewable(record)
+                ) {
+                    try {
+                        const blob = await previewFile(code);
 
-                setResult({
-                    code,
-                    record,
-                    status,
-                    objectUrl
-                });
-            } catch (err) {
-                console.error("Cannot load file:", err);
+                        if (!active) {
+                            return;
+                        }
+
+                        objectUrl = URL.createObjectURL(blob);
+                    } catch {
+                        // Preview failure must not prevent downloading.
+                        objectUrl = "";
+                    }
+                }
 
                 if (active) {
                     setResult({
                         code,
-                        status: "error"
+                        record,
+                        status,
+                        objectUrl
+                    });
+                }
+            } catch (err) {
+                if (active) {
+                    setResult({
+                        code,
+                        status:
+                            err?.response?.status === 404
+                                ? "unavailable"
+                                : err?.response?.status === 410
+                                    ? "expired"
+                                    : "error",
+                        message: getApiErrorMessage(err)
                     });
                 }
             }
@@ -105,7 +146,10 @@ function DownloadPage() {
     }, [code]);
 
     async function handleDownload() {
-        if (isDownloading) {
+        if (
+            isDownloading ||
+            result?.status !== "available"
+        ) {
             return;
         }
 
@@ -113,39 +157,75 @@ function DownloadPage() {
         setError("");
 
         try {
-            const response = await consumeMockDownload(code);
+            const blob = await downloadFile(code);
 
-            if (response.status !== "available") {
-                setResult((previous) => ({
-                    ...previous,
-                    status: response.status
-                }));
-
-                return;
-            }
-
-            const updatedRecord = response.record;
+            const downloadUrl = URL.createObjectURL(blob);
 
             const link = document.createElement("a");
 
-            link.href = result.objectUrl;
-            link.download = updatedRecord.fileName;
+            link.href = downloadUrl;
+            link.download = result.record.originalFileName;
 
             document.body.appendChild(link);
-            link.click();
-            link.remove();
+
+            try {
+                link.click();
+            } finally {
+                link.remove();
+
+                setTimeout(() => {
+                    URL.revokeObjectURL(downloadUrl);
+                }, 1000);
+            }
+
+            const updatedRecord = {
+                ...result.record,
+                downloadCount:
+                    result.record.downloadCount + 1
+            };
+
+            const updatedStatus = getFileStatus(updatedRecord);
 
             setResult((previous) => ({
                 ...previous,
                 record: updatedRecord,
-                status: getFileStatus(updatedRecord)
+                status: updatedStatus
             }));
-        } catch (err) {
-            console.error("Download failed:", err);
 
-            setError(
-                "Unable to download the file. Please try again."
-            );
+            if (updatedStatus === "available") {
+                try {
+                    const latestRecord =
+                        await getFileMetadata(code);
+
+                    setResult((previous) => ({
+                        ...previous,
+                        record: latestRecord,
+                        status: getFileStatus(latestRecord)
+                    }));
+                } catch (refreshError) {
+                    if (
+                        refreshError?.response?.status === 404 ||
+                        refreshError?.response?.status === 410
+                    ) {
+                        setResult((previous) => ({
+                            ...previous,
+                            status: "unavailable"
+                        }));
+                    }
+                }
+            }
+
+        } catch (err) {
+            const status = err?.response?.status;
+
+            if (status === 404 || status === 410) {
+                setResult((previous) => ({
+                    ...previous,
+                    status: "unavailable"
+                }));
+            } else {
+                setError(getApiErrorMessage(err));
+            }
         } finally {
             setIsDownloading(false);
         }
@@ -171,7 +251,10 @@ function DownloadPage() {
             missing: "This file does not exist.",
             expired: "This file has expired.",
             limit: "Download limit reached.",
-            error: "Unable to load this file."
+            unavailable:
+                "This file does not exist, has expired, or has reached its download limit.",
+            error:
+                result.message || "Unable to load this file."
         };
 
         return (
@@ -192,12 +275,10 @@ function DownloadPage() {
 
     const { record, objectUrl } = result;
 
-    const isImage = IMAGE_TYPES.includes(
-        record.fileType
-    );
+    const isImage = isPreviewable(record);
 
     const remainingDownloads =
-        record.maxDownloads === null
+        record.maxDownloads == null
             ? "Unlimited"
             : `${Math.max(
                 0,
@@ -228,14 +309,16 @@ function DownloadPage() {
                     )}
 
                     <div className="download-file-details">
-                        <strong>{record.fileName}</strong>
+                        <strong>
+                            {record.originalFileName}
+                        </strong>
 
                         <span>
-                            {formatFileSize(record.fileSize)}
+                            {formatFileSize(record.sizeBytes)}
                         </span>
 
                         <span>
-                            {record.fileType ||
+                            {record.mimeType ||
                                 "Unknown file type"}
                         </span>
                     </div>
@@ -246,10 +329,10 @@ function DownloadPage() {
                 </div>
 
                 <div className="file-preview">
-                    {isImage ? (
+                    {isImage && objectUrl ? (
                         <img
                             src={objectUrl}
-                            alt={record.fileName}
+                            alt={record.originalFileName}
                             className="preview-image"
                         />
                     ) : (
@@ -273,9 +356,9 @@ function DownloadPage() {
                         </span>
 
                         <strong>
-                            {record.expiresAt === null
+                            {record.expiresAt == null
                                 ? "Never"
-                                : new Date(
+                                : parseServerDate(
                                     record.expiresAt
                                 ).toLocaleString()}
                         </strong>
@@ -326,11 +409,6 @@ function DownloadPage() {
                     <CloudUpload size={18} />
                     Upload Your Own File
                 </Link>
-
-                <div className="upload-message">
-                    Demo mode: file stored locally
-                    in this browser.
-                </div>
             </div>
         </>
     );

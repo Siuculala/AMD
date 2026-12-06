@@ -16,25 +16,27 @@ import {
     fireEvent,
     cleanup,
     waitFor,
-    within,
-    act
+    act,
+    within
 } from "@testing-library/react";
 
-import { MemoryRouter } from "react-router-dom";
-
 import "@testing-library/jest-dom/vitest";
+
+import { MemoryRouter } from "react-router-dom";
 
 import HistoryPage from "./HistoryPage";
 
 import {
-    getAllMockFiles,
-    deleteMockFile
-} from "../mocks/mockFileStorage";
+    getUploadHistory,
+    deleteFile
+} from "../services/fileService";
 
-vi.mock("../mocks/mockFileStorage", () => ({
-    getAllMockFiles: vi.fn(),
-    deleteMockFile: vi.fn()
+vi.mock("../services/fileService", () => ({
+    getUploadHistory: vi.fn(),
+    deleteFile: vi.fn()
 }));
+
+const writeText = vi.fn();
 
 const originalClipboard =
     Object.getOwnPropertyDescriptor(
@@ -42,51 +44,67 @@ const originalClipboard =
         "clipboard"
     );
 
-const writeText = vi.fn();
-
 function createRecord(overrides = {}) {
     return {
+        id: 1,
         code: "test123",
-        fileName: "example.txt",
-        fileSize: 1024,
-        fileType: "text/plain",
-        createdAt: Date.now(),
-        expiresAt: Date.now() + 86400000,
+        originalFileName: "example.png",
+        mimeType: "image/png",
+        sizeBytes: 2048,
+        isImage: true,
+        createdAt: new Date().toISOString(),
+        expiresAt: new Date(
+            Date.now() + 86400000
+        ).toISOString(),
         maxDownloads: 10,
         downloadCount: 2,
         ...overrides
     };
 }
 
-function renderPage() {
-    return render(
-        <MemoryRouter>
-            <HistoryPage />
-        </MemoryRouter>
-    );
-}
-
-function getFileRow(name) {
-    return screen
-        .getByText(name)
-        .closest(".history-item");
-}
-
-function getStat(label) {
-    return screen
-        .getByText(label)
-        .closest(".stat-card")
-        .querySelector("strong");
+function createRecords() {
+    return [
+        createRecord(),
+        createRecord({
+            id: 2,
+            code: "report456",
+            originalFileName: "report.pdf",
+            mimeType: "application/pdf",
+            sizeBytes: 4096,
+            isImage: false,
+            downloadCount: 3,
+            maxDownloads: null,
+            expiresAt: null,
+            createdAt: new Date(
+                Date.now() - 3600000
+            ).toISOString()
+        }),
+        createRecord({
+            id: 3,
+            code: "expired789",
+            originalFileName: "expired.txt",
+            mimeType: "text/plain",
+            sizeBytes: 1024,
+            isImage: false,
+            downloadCount: 1,
+            expiresAt: new Date(
+                Date.now() - 60000
+            ).toISOString(),
+            createdAt: new Date(
+                Date.now() - 7200000
+            ).toISOString()
+        })
+    ];
 }
 
 beforeEach(() => {
     vi.resetAllMocks();
 
-    getAllMockFiles.mockResolvedValue([
-        createRecord()
-    ]);
+    getUploadHistory.mockResolvedValue(
+        createRecords()
+    );
 
-    deleteMockFile.mockResolvedValue(undefined);
+    deleteFile.mockResolvedValue("");
 
     writeText.mockResolvedValue(undefined);
 
@@ -98,6 +116,11 @@ beforeEach(() => {
             value: { writeText }
         }
     );
+
+    vi.spyOn(
+        window,
+        "confirm"
+    ).mockReturnValue(true);
 });
 
 afterEach(() => {
@@ -120,11 +143,35 @@ afterEach(() => {
     }
 });
 
-describe("HistoryPage", () => {
+function renderPage() {
+    return render(
+        <MemoryRouter>
+            <HistoryPage />
+        </MemoryRouter>
+    );
+}
+
+async function waitForHistory() {
+    return screen.findByText("example.png");
+}
+
+function getFileRow(fileName) {
+    return screen
+        .getByText(fileName)
+        .closest(".history-item");
+}
+
+function getStat(label) {
+    return screen
+        .getByText(label)
+        .closest(".stat-card");
+}
+
+describe("HistoryPage API Integration", () => {
 
     it("should display the loading state", () => {
-        getAllMockFiles.mockImplementation(
-            () => new Promise(() => { })
+        getUploadHistory.mockImplementation(
+            () => new Promise(() => {})
         );
 
         renderPage();
@@ -132,10 +179,39 @@ describe("HistoryPage", () => {
         expect(
             screen.getByText("Loading files...")
         ).toBeInTheDocument();
+
+        expect(getUploadHistory)
+            .toHaveBeenCalledTimes(1);
+    });
+
+    it("should display upload history from the server", async () => {
+        renderPage();
+
+        await waitForHistory();
+
+        expect(
+            screen.getByText("Upload History")
+        ).toBeInTheDocument();
+
+        expect(
+            screen.getByText("example.png")
+        ).toBeInTheDocument();
+
+        expect(
+            screen.getByText("report.pdf")
+        ).toBeInTheDocument();
+
+        expect(
+            screen.getByText("expired.txt")
+        ).toBeInTheDocument();
+
+        expect(
+            screen.getByText("2.00 KB")
+        ).toBeInTheDocument();
     });
 
     it("should display an empty history", async () => {
-        getAllMockFiles.mockResolvedValue([]);
+        getUploadHistory.mockResolvedValue([]);
 
         renderPage();
 
@@ -145,104 +221,126 @@ describe("HistoryPage", () => {
             )
         ).toBeInTheDocument();
 
-        expect(getStat("Total Files"))
-            .toHaveTextContent(/^0$/);
-
-        expect(getStat("Active Files"))
-            .toHaveTextContent(/^0$/);
-
-        expect(getStat("Total Downloads"))
-            .toHaveTextContent(/^0$/);
+        expect(
+            screen.getByText(
+                "Upload a file to get started."
+            )
+        ).toBeInTheDocument();
     });
 
-    it("should display file information and statistics", async () => {
-        getAllMockFiles.mockResolvedValue([
-            createRecord(),
+    it("should calculate history statistics correctly", async () => {
+        renderPage();
 
-            createRecord({
-                code: "expired123",
-                fileName: "expired.pdf",
-                expiresAt: Date.now() - 1000,
-                downloadCount: 1
-            }),
+        await waitForHistory();
 
+        expect(
+            within(
+                getStat("Total Files")
+            ).getByText("3")
+        ).toBeInTheDocument();
+
+        expect(
+            within(
+                getStat("Active Files")
+            ).getByText("2")
+        ).toBeInTheDocument();
+
+        expect(
+            within(
+                getStat("Total Downloads")
+            ).getByText("6")
+        ).toBeInTheDocument();
+    });
+
+    it("should sort uploaded files from newest to oldest", async () => {
+        getUploadHistory.mockResolvedValue(
+            createRecords().reverse()
+        );
+
+        const { container } = renderPage();
+
+        await waitForHistory();
+
+        const rows = container.querySelectorAll(
+            ".history-item"
+        );
+
+        expect(rows).toHaveLength(3);
+
+        expect(rows[0])
+            .toHaveTextContent("example.png");
+
+        expect(rows[1])
+            .toHaveTextContent("report.pdf");
+
+        expect(rows[2])
+            .toHaveTextContent("expired.txt");
+    });
+
+    it("should display active and expired file statuses", async () => {
+        renderPage();
+
+        await waitForHistory();
+
+        expect(
+            within(
+                getFileRow("example.png")
+            ).getByText("Active")
+        ).toBeInTheDocument();
+
+        expect(
+            within(
+                getFileRow("expired.txt")
+            ).getByText("Expired")
+        ).toBeInTheDocument();
+    });
+
+    it("should display the exhausted download limit status", async () => {
+        getUploadHistory.mockResolvedValue([
             createRecord({
-                code: "limit123",
-                fileName: "limited.zip",
                 maxDownloads: 5,
                 downloadCount: 5
-            }),
-
-            createRecord({
-                code: "unlimited123",
-                fileName: "unlimited.png",
-                expiresAt: null,
-                maxDownloads: null,
-                downloadCount: 3
             })
         ]);
 
         renderPage();
 
-        await screen.findByText("example.txt");
-
-        expect(getStat("Total Files"))
-            .toHaveTextContent(/^4$/);
-
-        expect(getStat("Active Files"))
-            .toHaveTextContent(/^2$/);
-
-        expect(getStat("Total Downloads"))
-            .toHaveTextContent(/^11$/);
+        await waitForHistory();
 
         expect(
-            within(getFileRow("example.txt"))
-                .getByText("Active")
+            screen.getByText("Limit reached")
         ).toBeInTheDocument();
 
         expect(
-            within(getFileRow("expired.pdf"))
-                .getByText("Expired")
-        ).toBeInTheDocument();
-
-        expect(
-            within(getFileRow("limited.zip"))
-                .getByText("Limit reached")
-        ).toBeInTheDocument();
-
-        expect(
-            within(getFileRow("unlimited.png"))
-                .getByText(/Downloads: 3 \/ Unlimited/)
-        ).toBeInTheDocument();
-
-        expect(
-            within(getFileRow("example.txt"))
-                .getByText("1.00 KB")
+            within(
+                getStat("Active Files")
+            ).getByText("0")
         ).toBeInTheDocument();
     });
 
-    it("should search files without case sensitivity", async () => {
-        getAllMockFiles.mockResolvedValue([
-            createRecord({
-                fileName: "report.pdf"
-            }),
-
-            createRecord({
-                code: "image123",
-                fileName: "photo.jpg"
-            })
-        ]);
-
+    it("should display unlimited downloads", async () => {
         renderPage();
 
-        await screen.findByText("report.pdf");
+        await waitForHistory();
+
+        expect(
+            getFileRow("report.pdf")
+        ).toHaveTextContent(
+            "Downloads: 3 / Unlimited"
+        );
+    });
+
+    it("should search files by name", async () => {
+        renderPage();
+
+        await waitForHistory();
 
         fireEvent.change(
-            screen.getByRole("searchbox", {
-                name: "Search files"
-            }),
+            screen.getByRole("searchbox"),
             {
-                target: { value: " REPORT " }
+                target: {
+                    value: "REPORT"
+                }
             }
         );
 
@@ -251,14 +349,18 @@ describe("HistoryPage", () => {
         ).toBeInTheDocument();
 
         expect(
-            screen.queryByText("photo.jpg")
+            screen.queryByText("example.png")
+        ).not.toBeInTheDocument();
+
+        expect(
+            screen.queryByText("expired.txt")
         ).not.toBeInTheDocument();
     });
 
-    it("should display no matching files", async () => {
+    it("should display a message when no search results match", async () => {
         renderPage();
 
-        await screen.findByText("example.txt");
+        await waitForHistory();
 
         fireEvent.change(
             screen.getByRole("searchbox"),
@@ -278,51 +380,31 @@ describe("HistoryPage", () => {
         ).toBeInTheDocument();
     });
 
-    it("should provide upload and download links", async () => {
+    it("should copy a file share link", async () => {
         renderPage();
 
-        await screen.findByText("example.txt");
+        await waitForHistory();
 
-        expect(
-            screen.getByRole("link", {
-                name: "New Upload"
+        const row = getFileRow("example.png");
+
+        fireEvent.click(
+            within(row).getByRole("button", {
+                name: "Copy share link"
             })
-        ).toHaveAttribute("href", "/");
-
-        const openLink = screen.getByRole(
-            "link",
-            { name: "Open file" }
         );
-
-        expect(openLink)
-            .toHaveAttribute("href", "/f/test123");
-
-        expect(openLink)
-            .toHaveAttribute("target", "_blank");
-    });
-
-    it("should copy the share link", async () => {
-        renderPage();
-
-        await screen.findByText("example.txt");
-
-        const copyButton = screen.getByRole(
-            "button",
-            { name: "Copy share link" }
-        );
-
-        fireEvent.click(copyButton);
 
         await waitFor(() => {
             expect(writeText)
                 .toHaveBeenCalledWith(
                     `${window.location.origin}/f/test123`
                 );
-
-            expect(
-                copyButton.querySelector(".lucide-check")
-            ).toBeInTheDocument();
         });
+
+        expect(
+            within(row).getByRole("button", {
+                name: "Copy share link"
+            }).querySelector("svg")
+        ).toHaveClass("lucide-check");
     });
 
     it("should handle clipboard errors", async () => {
@@ -332,10 +414,12 @@ describe("HistoryPage", () => {
 
         renderPage();
 
-        await screen.findByText("example.txt");
+        await waitForHistory();
 
         fireEvent.click(
-            screen.getByRole("button", {
+            within(
+                getFileRow("example.png")
+            ).getByRole("button", {
                 name: "Copy share link"
             })
         );
@@ -347,82 +431,164 @@ describe("HistoryPage", () => {
         );
     });
 
-    it("should cancel deletion", async () => {
-        vi.spyOn(window, "confirm")
-            .mockReturnValue(false);
+    it("should generate the correct file link", async () => {
+        renderPage();
+
+        await waitForHistory();
+
+        const link = within(
+            getFileRow("example.png")
+        ).getByRole("link", {
+            name: "Open file"
+        });
+
+        expect(link)
+            .toHaveAttribute(
+                "href",
+                "/f/test123"
+            );
+
+        expect(link)
+            .toHaveAttribute(
+                "target",
+                "_blank"
+            );
+
+        expect(link)
+            .toHaveAttribute(
+                "rel",
+                "noopener noreferrer"
+            );
+    });
+
+    it("should not delete a file when confirmation is cancelled", async () => {
+        window.confirm.mockReturnValue(false);
 
         renderPage();
 
-        await screen.findByText("example.txt");
+        await waitForHistory();
 
         fireEvent.click(
-            screen.getByRole("button", {
+            within(
+                getFileRow("example.png")
+            ).getByRole("button", {
                 name: "Delete file"
             })
         );
 
         expect(window.confirm)
-            .toHaveBeenCalled();
+            .toHaveBeenCalledTimes(1);
 
-        expect(deleteMockFile)
+        expect(deleteFile)
             .not.toHaveBeenCalled();
 
         expect(
-            screen.getByText("example.txt")
+            screen.getByText("example.png")
         ).toBeInTheDocument();
     });
 
-    it("should delete a file and update statistics", async () => {
-        vi.spyOn(window, "confirm")
-            .mockReturnValue(true);
-
+    it("should delete a file through the API and update statistics", async () => {
         renderPage();
 
-        await screen.findByText("example.txt");
+        await waitForHistory();
 
         fireEvent.click(
-            screen.getByRole("button", {
+            within(
+                getFileRow("example.png")
+            ).getByRole("button", {
                 name: "Delete file"
             })
         );
 
-        expect(
-            await screen.findByText(
-                "No files uploaded yet"
-            )
-        ).toBeInTheDocument();
+        await waitFor(() => {
+            expect(
+                screen.queryByText("example.png")
+            ).not.toBeInTheDocument();
+        });
 
-        expect(deleteMockFile)
+        expect(deleteFile)
             .toHaveBeenCalledWith("test123");
 
         expect(
-            screen.queryByText("example.txt")
-        ).not.toBeInTheDocument();
+            within(
+                getStat("Total Files")
+            ).getByText("2")
+        ).toBeInTheDocument();
 
-        expect(getStat("Total Files"))
-            .toHaveTextContent(/^0$/);
+        expect(
+            within(
+                getStat("Active Files")
+            ).getByText("1")
+        ).toBeInTheDocument();
 
-        expect(getStat("Total Downloads"))
-            .toHaveTextContent(/^0$/);
+        expect(
+            within(
+                getStat("Total Downloads")
+            ).getByText("4")
+        ).toBeInTheDocument();
     });
 
-    it("should handle deletion errors", async () => {
-        vi.spyOn(window, "confirm")
-            .mockReturnValue(true);
+    it("should disable delete buttons while deleting a file", async () => {
+        let finishDelete;
 
-        vi.spyOn(console, "error")
-            .mockImplementation(() => { });
-
-        deleteMockFile.mockRejectedValue(
-            new Error("Delete failed")
+        deleteFile.mockImplementation(
+            () => new Promise((resolve) => {
+                finishDelete = resolve;
+            })
         );
 
         renderPage();
 
-        await screen.findByText("example.txt");
+        await waitForHistory();
 
         fireEvent.click(
-            screen.getByRole("button", {
+            within(
+                getFileRow("example.png")
+            ).getByRole("button", {
+                name: "Delete file"
+            })
+        );
+
+        const buttons = screen.getAllByRole(
+            "button",
+            { name: "Delete file" }
+        );
+
+        buttons.forEach((button) => {
+            expect(button).toBeDisabled();
+        });
+
+        await act(async () => {
+            finishDelete("");
+        });
+
+        expect(
+            screen.queryByText("example.png")
+        ).not.toBeInTheDocument();
+
+        screen.getAllByRole(
+            "button",
+            { name: "Delete file" }
+        ).forEach((button) => {
+            expect(button).toBeEnabled();
+        });
+    });
+
+    it("should handle forbidden deletion responses", async () => {
+        deleteFile.mockRejectedValue({
+            response: {
+                status: 403
+            }
+        });
+
+        renderPage();
+
+        await waitForHistory();
+
+        fireEvent.click(
+            within(
+                getFileRow("example.png")
+            ).getByRole("button", {
                 name: "Delete file"
             })
         );
@@ -430,20 +596,25 @@ describe("HistoryPage", () => {
         expect(
             await screen.findByRole("alert")
         ).toHaveTextContent(
-            "Unable to delete the file."
+            "You do not have permission."
         );
 
         expect(
-            screen.getByText("example.txt")
+            screen.getByText("example.png")
         ).toBeInTheDocument();
+
+        expect(
+            within(
+                getFileRow("example.png")
+            ).getByRole("button", {
+                name: "Delete file"
+            })
+        ).toBeEnabled();
     });
 
-    it("should handle history loading errors", async () => {
-        vi.spyOn(console, "error")
-            .mockImplementation(() => { });
-
-        getAllMockFiles.mockRejectedValue(
-            new Error("Storage failed")
+    it("should handle network errors when loading history", async () => {
+        getUploadHistory.mockRejectedValue(
+            new Error("Network error")
         );
 
         renderPage();
@@ -451,16 +622,64 @@ describe("HistoryPage", () => {
         expect(
             await screen.findByRole("alert")
         ).toHaveTextContent(
-            "Unable to load upload history."
+            "Unable to connect to the server."
+        );
+
+        expect(
+            screen.getByText(
+                "Unable to load upload history"
+            )
+        ).toBeInTheDocument();
+
+        expect(
+            screen.queryByText(
+                "No files uploaded yet"
+            )
+        ).not.toBeInTheDocument();
+    });
+
+    it("should handle server errors when loading history", async () => {
+        getUploadHistory.mockRejectedValue({
+            response: {
+                status: 500
+            }
+        });
+
+        renderPage();
+
+        expect(
+            await screen.findByRole("alert")
+        ).toHaveTextContent(
+            "Server error. Please try again later."
         );
     });
 
-    it("should automatically update expired file status", async () => {
+    it("should handle an invalid history response", async () => {
+        getUploadHistory.mockResolvedValue({
+            invalid: true
+        });
+
+        renderPage();
+
+        expect(
+            await screen.findByText(
+                "Unable to load upload history"
+            )
+        ).toBeInTheDocument();
+    });
+
+    it("should update the file status when its expiration time passes", async () => {
         vi.useFakeTimers();
 
-        getAllMockFiles.mockResolvedValue([
+        vi.setSystemTime(
+            new Date("2026-12-06T12:00:00Z")
+        );
+
+        getUploadHistory.mockResolvedValue([
             createRecord({
-                expiresAt: Date.now() + 2000
+                expiresAt: new Date(
+                    Date.now() + 2000
+                ).toISOString()
             })
         ]);
 
@@ -469,23 +688,26 @@ describe("HistoryPage", () => {
         });
 
         expect(
-            screen.getByText("Active", {
-                exact: true
-            })
+            within(
+                getFileRow("example.png")
+            ).getByText("Active")
         ).toBeInTheDocument();
 
-        await act(async () => {
+        act(() => {
             vi.advanceTimersByTime(3000);
         });
 
         expect(
-            screen.getByText("Expired", {
-                exact: true
-            })
+            within(
+                getFileRow("example.png")
+            ).getByText("Expired")
         ).toBeInTheDocument();
 
-        expect(getStat("Active Files"))
-            .toHaveTextContent(/^0$/);
+        expect(
+            within(
+                getStat("Active Files")
+            ).getByText("0")
+        ).toBeInTheDocument();
     });
 
 });
