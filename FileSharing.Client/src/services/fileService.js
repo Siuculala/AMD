@@ -1,5 +1,6 @@
 
 import api from "./api";
+import { getOwnerToken } from "../utils/ownerToken";
 
 export async function uploadFile(
     file,
@@ -12,10 +13,11 @@ export async function uploadFile(
     formData.append("file", file);
 
     if (expiration !== "never") {
-        formData.append(
-            "expirationHours",
-            expiration
-        );
+        const expiresAt = new Date(
+            Date.now() + Number(expiration) * 60 * 60 * 1000
+        ).toISOString();
+
+        formData.append("expiresAt", expiresAt);
     }
 
     if (downloadLimit !== "unlimited") {
@@ -26,9 +28,12 @@ export async function uploadFile(
     }
 
     const response = await api.post(
-        "/files",
+        "/files/upload",
         formData,
         {
+            headers: {
+                "X-Owner-Token": getOwnerToken()
+            },
             onUploadProgress: (event) => {
                 if (event.total && onProgress) {
                     const progress = Math.round(
@@ -46,7 +51,7 @@ export async function uploadFile(
 
 export async function getFileMetadata(code) {
     const response = await api.get(
-        `/files/${encodeURIComponent(code)}/metadata`
+        `/files/${encodeURIComponent(code)}`
     );
 
     return response.data;
@@ -65,7 +70,7 @@ export async function previewFile(code) {
 
 export async function downloadFile(code) {
     const response = await api.get(
-        `/files/${encodeURIComponent(code)}`,
+        `/files/${encodeURIComponent(code)}/download`,
         {
             responseType: "blob"
         }
@@ -75,14 +80,26 @@ export async function downloadFile(code) {
 }
 
 export async function getUploadHistory() {
-    const response = await api.get("/files");
+    const response = await api.get(
+        "/files",
+        {
+            headers: {
+                "X-Owner-Token": getOwnerToken()
+            }
+        }
+    );
 
     return response.data;
 }
 
 export async function deleteFile(code) {
     const response = await api.delete(
-        `/files/${encodeURIComponent(code)}`
+        `/files/${encodeURIComponent(code)}`,
+        {
+            headers: {
+                "X-Owner-Token": getOwnerToken()
+            }
+        }
     );
 
     return response.data;
