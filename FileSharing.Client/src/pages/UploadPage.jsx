@@ -1,3 +1,4 @@
+import "./password.css";
 
 import { useState } from "react";
 import { Upload, LoaderCircle } from "lucide-react";
@@ -12,6 +13,7 @@ import { getApiErrorMessage } from "../utils/apiError";
 
 function UploadPage() {
     const [file, setFile] = useState(null);
+    const [password, setPassword] = useState("");
     const [expiration, setExpiration] = useState("24");
     const [downloadLimit, setDownloadLimit] = useState("10");
     const [result, setResult] = useState(null);
@@ -26,6 +28,15 @@ function UploadPage() {
             return;
         }
 
+        if (password && (
+            !password.trim() ||
+            password.length < 8 ||
+            password.length > 128
+        )) {
+            setError("Password must contain between 8 and 128 characters.");
+            return;
+        }
+
         setIsUploading(true);
         setProgress(null);
         setError("");
@@ -35,7 +46,8 @@ function UploadPage() {
                 file,
                 expiration,
                 downloadLimit,
-                setProgress
+                setProgress,
+                ...(password ? [password] : [])
             );
 
             if (!record?.code) {
@@ -57,6 +69,7 @@ function UploadPage() {
                 autoCopied = false;
             }
 
+            setPassword("");
             setResult({
                 file,
                 shareUrl,
@@ -76,6 +89,7 @@ function UploadPage() {
 
     function handleReset() {
         setFile(null);
+        setPassword("");
         setExpiration("24");
         setDownloadLimit("10");
         setResult(null);
@@ -139,6 +153,29 @@ function UploadPage() {
                             downloadLimit={downloadLimit}
                             setDownloadLimit={setDownloadLimit}
                         />
+                        <div className="password-field">
+                            <label htmlFor="upload-password">
+                                Password Protection (Optional)
+                            </label>
+
+                            <input
+                                id="upload-password"
+                                type="password"
+                                value={password}
+                                onChange={event =>
+                                    setPassword(event.target.value)
+                                }
+                                minLength={8}
+                                maxLength={128}
+                                autoComplete="new-password"
+                                placeholder="Enter a password"
+                            />
+
+                            <small>
+                                Leave empty for public access.
+                                Passwords must contain 8-128 characters.
+                            </small>
+                        </div>
                     </fieldset>
 
                     {isUploading && (

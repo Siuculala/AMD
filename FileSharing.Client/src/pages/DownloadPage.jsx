@@ -1,3 +1,4 @@
+import "./password.css";
 
 import { useEffect, useState } from "react";
 import { useParams, Link } from "react-router-dom";
@@ -75,6 +76,9 @@ function DownloadPage() {
 
 function DownloadContent({ code }) {
     const [result, setResult] = useState(null);
+    const [password, setPassword] = useState("");
+    const [previewRequest, setPreviewRequest] = useState(null);
+    const [protectedPreview, setProtectedPreview] = useState(null);
     const [isDownloading, setIsDownloading] = useState(false);
     const [error, setError] = useState("");
 
@@ -94,6 +98,7 @@ function DownloadContent({ code }) {
 
                 if (
                     status === "available" &&
+                    !record.isPasswordProtected &&
                     isPreviewable(record)
                 ) {
                     try {
@@ -145,6 +150,56 @@ function DownloadContent({ code }) {
         };
     }, [code]);
 
+    useEffect(() => {
+        if (!previewRequest) {
+            return;
+        }
+
+        let active = true;
+        let url = "";
+
+        async function loadProtectedPreview() {
+            try {
+                const blob = await previewFile(
+                    code,
+                    previewRequest.password
+                );
+
+                if (active) {
+                    url = URL.createObjectURL(blob);
+
+                    setProtectedPreview({
+                        request: previewRequest,
+                        objectUrl: url
+                    });
+                }
+            } catch (err) {
+                if (active) {
+                    const status = err?.response?.status;
+
+                    setProtectedPreview({
+                        request: previewRequest,
+                        error: status === 403
+                            ? "Incorrect password."
+                            : status === 429
+                                ? "Too many attempts. Try again later."
+                                : getApiErrorMessage(err)
+                    });
+                }
+            }
+        }
+
+        loadProtectedPreview();
+
+        return () => {
+            active = false;
+
+            if (url) {
+                URL.revokeObjectURL(url);
+            }
+        };
+    }, [code, previewRequest]);
+
     async function handleDownload() {
         if (
             isDownloading ||
@@ -157,7 +212,9 @@ function DownloadContent({ code }) {
         setError("");
 
         try {
-            const blob = await downloadFile(code);
+            const blob = result.record.isPasswordProtected
+                ? await downloadFile(code, password)
+                : await downloadFile(code);
 
             const downloadUrl = URL.createObjectURL(blob);
 
@@ -224,7 +281,13 @@ function DownloadContent({ code }) {
                     status: "unavailable"
                 }));
             } else {
-                setError(getApiErrorMessage(err));
+                setError(
+                    status === 403
+                        ? "Incorrect password."
+                        : status === 429
+                            ? "Too many attempts. Try again later."
+                            : getApiErrorMessage(err)
+                );
             }
         } finally {
             setIsDownloading(false);
@@ -274,6 +337,19 @@ function DownloadContent({ code }) {
     }
 
     const { record, objectUrl } = result;
+
+    const currentPreview =
+        previewRequest &&
+        protectedPreview?.request === previewRequest
+            ? protectedPreview
+            : null;
+
+    const previewLoading =
+        Boolean(previewRequest && !currentPreview);
+
+    const visibleObjectUrl = record.isPasswordProtected
+        ? currentPreview?.objectUrl
+        : objectUrl;
 
     const isImage = isPreviewable(record);
 
@@ -328,10 +404,59 @@ function DownloadContent({ code }) {
                     </span>
                 </div>
 
+                {record.isPasswordProtected && (
+                    <div className="password-field">
+                        <label htmlFor="download-password">
+                            Password Protected File
+                        </label>
+
+                        <input
+                            id="download-password"
+                            type="password"
+                            value={password}
+                            autoComplete="current-password"
+                            maxLength={128}
+                            disabled={isDownloading}
+                            placeholder="Enter the file password"
+                            onChange={event => {
+                                setPassword(event.target.value);
+                                setPreviewRequest(null);
+                                setProtectedPreview(null);
+                                setError("");
+                            }}
+                        />
+
+                        <small>
+                            Enter the password provided by the file owner.
+                        </small>
+
+                        {isImage && (
+                            <button
+                                type="button"
+                                className="download-action-btn"
+                                disabled={!password || previewLoading}
+                                onClick={() =>
+                                    setPreviewRequest({ password })
+                                }
+                            >
+                                {previewLoading
+                                    ? "Checking password..."
+                                    : "Unlock Preview"}
+                            </button>
+                        )}
+
+                        {currentPreview?.error && (
+                            <div className="file-error" role="alert">
+                                {currentPreview.error}
+                            </div>
+                        )}
+                    </div>
+                )}
+
                 <div className="file-preview">
-                    {isImage && objectUrl ? (
+                    {isImage && visibleObjectUrl ? (
                         <img
-                            src={objectUrl}
+                            src={visibleObjectUrl}
                             alt={record.originalFileName}
                             className="preview-image"
                         />
@@ -380,7 +505,7 @@ function DownloadContent({ code }) {
                     type="button"
                     className="download-action-btn"
                     onClick={handleDownload}
-                    disabled={isDownloading}
+                    disabled={isDownloading || (record.isPasswordProtected && !password)}
                 >
                     {isDownloading ? (
                         <>

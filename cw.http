@@ -1,46 +1,51 @@
 @host = https://localhost:7162
+@ownerToken = amd-local-test-owner
+@code = REPLACE_WITH_UPLOADED_CODE
 
-### Tất cả — mong đợi 200, 3 phần tử
+### Upload file - expected 201
+POST {{host}}/files
+X-Owner-Token: {{ownerToken}}
+Content-Type: multipart/form-data; boundary=AMDTestBoundary
+
+--AMDTestBoundary
+Content-Disposition: form-data; name="file"; filename="sample.txt"
+Content-Type: text/plain
+
+AMD201 File Sharing Service
+--AMDTestBoundary--
+
+### Owner history - expected 200
 GET {{host}}/files
-Accept: application/json
+X-Owner-Token: {{ownerToken}}
 
-### Còn hạn — mong đợi 200
-GET {{host}}/files/demo01
-Accept: application/json
+### Missing owner token - expected 400
+GET {{host}}/files
 
-### Đã hết hạn — mong đợi 404
-GET {{host}}/files/demo02
-Accept: application/json
+### File metadata - expected 200
+GET {{host}}/files/{{code}}
 
-### Hết lượt tải 5/5 — mong đợi 404
-GET {{host}}/files/demo03
-Accept: application/json
+### Text file preview - expected 415
+GET {{host}}/files/{{code}}/preview
 
-### Tạo mới — mong đợi 201
+### Download file - expected 200
+GET {{host}}/files/{{code}}/download
+
+### Reject legacy JSON upload - expected 415
 POST {{host}}/files
 Content-Type: application/json
 
 {
-  "code": "test99",
-  "originalFileName": "file-test.png",
-  "mimeType": "image/png",
-  "sizeBytes": 102400,
-  "storagePath": "uploads/file-test.png",
-  "isImage": true
+  "code": "invalid",
+  "originalFileName": "sample.txt"
 }
 
-### Tạo trùng mã — mong đợi 409
-POST {{host}}/files
-Content-Type: application/json
+### Unauthorized deletion - expected 403
+DELETE {{host}}/files/{{code}}
+X-Owner-Token: wrong-owner
 
-{
-  "code": "demo01",
-  "originalFileName": "trung-ma.png",
-  "mimeType": "image/png",
-  "sizeBytes": 102400,
-  "storagePath": "uploads/trung-ma.png",
-  "isImage": true
-}
+### Authorized deletion - expected 204
+DELETE {{host}}/files/{{code}}
+X-Owner-Token: {{ownerToken}}
 
-### Xóa mềm — mong đợi 204
-DELETE {{host}}/files/test99
+### Deleted file metadata - expected 404
+GET {{host}}/files/{{code}}
