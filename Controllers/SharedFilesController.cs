@@ -40,12 +40,31 @@ namespace cw.Controllers
 
             var token = ownerToken.Trim();
 
+            if (token.Length > 100)
+            {
+                return BadRequest(new
+                {
+                    message = "Invalid X-Owner-Token."
+                });
+            }
+
+            var now = DateTime.UtcNow;
+
             var files = await _context.SharedFile
-                .Where(f => !f.IsDeleted && f.OwnerToken == token)
+                .Where(f =>
+                    !f.IsDeleted &&
+                    f.OwnerToken == token &&
+                    (!f.ExpiresAt.HasValue || f.ExpiresAt.Value > now) &&
+                    (!f.MaxDownloads.HasValue ||
+                        f.DownloadCount < f.MaxDownloads.Value))
                 .OrderByDescending(f => f.CreatedAt)
                 .ToListAsync();
 
-            return files.Select(FileResponseDto.FromEntity).ToList();
+            return files
+                .Where(f => string.Equals(
+                    f.OwnerToken, token, StringComparison.Ordinal))
+                .Select(FileResponseDto.FromEntity)
+                .ToList();
         }
 
         // GET /files/{code} - file metadata.
@@ -62,6 +81,7 @@ namespace cw.Controllers
         }
 
         // POST /files/upload - multipart/form-data upload.
+        [HttpPost]
         [HttpPost("upload")]
         [Consumes("multipart/form-data")]
         public async Task<ActionResult<FileResponseDto>> Upload(
@@ -256,12 +276,13 @@ namespace cw.Controllers
             return PhysicalFile(fullPath, verifiedMimeType);
         }
 
-        // GET /files/{code}/download - download and increment DownloadCount.
+        // GET /files/{code}/download - atomic download reservation.
         [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
         [HttpGet("{code}/download")]
         public async Task<IActionResult> Download(string code)
         {
             var file = await FindActiveFileAsync(code);
+
             if (file == null)
             {
                 return NotFound();
@@ -272,9 +293,17 @@ namespace cw.Controllers
                 return NotFound();
             }
 
+            FileStream stream;
+
             try
             {
-                _ = System.IO.File.GetAttributes(fullPath);
+                stream = new FileStream(
+                    fullPath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.Read | FileShare.Delete,
+                    bufferSize: 81920,
+                    options: FileOptions.Asynchronous);
             }
             catch (FileNotFoundException)
             {
@@ -285,15 +314,41 @@ namespace cw.Controllers
                 return NotFound();
             }
 
-            file.DownloadCount++;
-            await _context.SaveChangesAsync();
+            try
+            {
+                var now = DateTime.UtcNow;
 
-            Response.Headers["X-Content-Type-Options"] = "nosniff";
+                var updated = await _context.SharedFile
+                    .Where(f =>
+                        f.Id == file.Id &&
+                        !f.IsDeleted &&
+                        (!f.ExpiresAt.HasValue || f.ExpiresAt.Value > now) &&
+                        (!f.MaxDownloads.HasValue ||
+                            f.DownloadCount < f.MaxDownloads.Value))
+                    .ExecuteUpdateAsync(
+                        setters => setters.SetProperty(
+                            f => f.DownloadCount,
+                            f => f.DownloadCount + 1),
+                        HttpContext.RequestAborted);
 
-            return PhysicalFile(
-                fullPath,
-                "application/octet-stream",
-                file.OriginalFileName);
+                if (updated == 0)
+                {
+                    await stream.DisposeAsync();
+                    return NotFound();
+                }
+
+                Response.Headers["X-Content-Type-Options"] = "nosniff";
+
+                return File(
+                    stream,
+                    "application/octet-stream",
+                    file.OriginalFileName);
+            }
+            catch
+            {
+                await stream.DisposeAsync();
+                throw;
+            }
         }
 
         // DELETE /files/{code} - logical delete first, then physical cleanup.
@@ -348,37 +403,6 @@ namespace cw.Controllers
             return NoContent();
         }
 
-        // Legacy POST /files endpoint retained for existing cw.http tests/compatibility.
-        [HttpPost]
-        public async Task<ActionResult<FileResponseDto>> Create(SharedFile sharedfile)
-        {
-            if (await _context.SharedFile.AnyAsync(f => f.Code == sharedfile.Code))
-            {
-                return Conflict(new { message = $"Code '{sharedfile.Code}' already exists." });
-            }
-
-            sharedfile.CreatedAt = DateTime.UtcNow;
-            sharedfile.DownloadCount = 0;
-            sharedfile.IsDeleted = false;
-
-            _context.SharedFile.Add(sharedfile);
-
-            try
-            {
-                await _context.SaveChangesAsync();
-            }
-            catch (DbUpdateException ex)
-                when (ex.InnerException is SqlException { Number: 2601 or 2627 })
-            {
-                return Conflict(new { message = $"Code '{sharedfile.Code}' already exists." });
-            }
-
-            return CreatedAtAction(
-                nameof(GetByCode),
-                new { code = sharedfile.Code },
-                FileResponseDto.FromEntity(sharedfile));
-        }
-
         // --- Helper methods ---
 
         private string GetWebRootPath()
@@ -420,7 +444,9 @@ namespace cw.Controllers
                 new[] { '/', '\\' },
                 StringSplitOptions.RemoveEmptyEntries);
 
-            if (segments.Length == 0 || segments.Any(segment => segment is "." or ".."))
+            if (segments.Length < 2 ||
+                !string.Equals(segments[0], "uploads", StringComparison.Ordinal) ||
+                segments.Any(segment => segment is "." or ".."))
             {
                 throw new InvalidOperationException("Storage path contains an invalid path segment.");
             }
@@ -572,7 +598,7 @@ namespace cw.Controllers
                 return null;
             }
 
-            if (file.ExpiresAt.HasValue && file.ExpiresAt.Value < DateTime.UtcNow)
+            if (file.ExpiresAt.HasValue && file.ExpiresAt.Value <= DateTime.UtcNow)
             {
                 return null;
             }

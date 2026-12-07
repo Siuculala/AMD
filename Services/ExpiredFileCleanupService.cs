@@ -69,7 +69,7 @@ namespace cw.Services
             var filesToClean = await db.SharedFile
                 .Where(file =>
                     file.IsDeleted ||
-                    (file.ExpiresAt != null && file.ExpiresAt < now) ||
+                    (file.ExpiresAt != null && file.ExpiresAt <= now) ||
                     (file.MaxDownloads != null && file.DownloadCount >= file.MaxDownloads))
                 .ToListAsync(cancellationToken);
 
@@ -219,7 +219,9 @@ namespace cw.Services
                 new[] { '/', '\\' },
                 StringSplitOptions.RemoveEmptyEntries);
 
-            if (segments.Length == 0 || segments.Any(segment => segment is "." or ".."))
+            if (segments.Length < 2 ||
+                !string.Equals(segments[0], "uploads", StringComparison.Ordinal) ||
+                segments.Any(segment => segment is "." or ".."))
             {
                 throw new InvalidOperationException("Storage path contains an invalid path segment.");
             }
