@@ -11,7 +11,7 @@ namespace cw.Controllers
     [ApiController]
     public class SharedFilesController : ControllerBase
     {
-        private const long MaxFileSizeBytes = 25 * 1024 * 1024;
+        private const long MaxFileSizeBytes = 10 * 1024 * 1024;
         private const string CodeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
 
         private readonly cwContext _context;
@@ -77,7 +77,7 @@ namespace cw.Controllers
 
             if (file.Length > MaxFileSizeBytes)
             {
-                return BadRequest(new { message = "File exceeds the 25 MB limit." });
+                return BadRequest(new { message = "File exceeds the 10 MB limit." });
             }
 
             if (maxDownloads.HasValue && maxDownloads.Value <= 0)
