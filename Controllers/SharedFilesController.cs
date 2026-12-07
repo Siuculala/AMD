@@ -120,16 +120,18 @@ namespace cw.Controllers
                 originalFileName = originalFileName[..255];
             }
 
-            var mimeType = string.IsNullOrWhiteSpace(file.ContentType)
-                ? "application/octet-stream"
-                : file.ContentType;
+            string? detectedImageType;
 
-            if (mimeType.Length > 100)
+            await using (var input = file.OpenReadStream())
             {
-                mimeType = mimeType[..100];
+                detectedImageType = await DetectImageMimeTypeAsync(
+                    input, HttpContext.RequestAborted);
             }
 
-            var isImage = mimeType.StartsWith("image/", StringComparison.OrdinalIgnoreCase);
+            var mimeType = detectedImageType
+                ?? "application/octet-stream";
+
+            var isImage = detectedImageType != null;
             var extension = GetSafeExtension(originalFileName);
             var savedFileName = $"{Guid.NewGuid():N}{extension}";
             var storagePath = $"uploads/{savedFileName}";
@@ -224,7 +226,34 @@ namespace cw.Controllers
                 return NotFound();
             }
 
-            return PhysicalFile(fullPath, file.MimeType);
+            string? verifiedMimeType;
+
+            try
+            {
+                await using var input = System.IO.File.OpenRead(fullPath);
+
+                verifiedMimeType = await DetectImageMimeTypeAsync(
+                    input, HttpContext.RequestAborted);
+            }
+            catch (FileNotFoundException)
+            {
+                return NotFound();
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return NotFound();
+            }
+
+            if (verifiedMimeType == null)
+            {
+                return StatusCode(
+                    StatusCodes.Status415UnsupportedMediaType,
+                    new { message = "Unsupported image format." });
+            }
+
+            Response.Headers["X-Content-Type-Options"] = "nosniff";
+
+            return PhysicalFile(fullPath, verifiedMimeType);
         }
 
         // GET /files/{code}/download - download and increment DownloadCount.
@@ -259,7 +288,12 @@ namespace cw.Controllers
             file.DownloadCount++;
             await _context.SaveChangesAsync();
 
-            return PhysicalFile(fullPath, file.MimeType, file.OriginalFileName);
+            Response.Headers["X-Content-Type-Options"] = "nosniff";
+
+            return PhysicalFile(
+                fullPath,
+                "application/octet-stream",
+                file.OriginalFileName);
         }
 
         // DELETE /files/{code} - logical delete first, then physical cleanup.
@@ -449,6 +483,67 @@ namespace cw.Controllers
                 _logger.LogWarning(ex, "Unable to delete {Description} at {Path}.", description, fullPath);
                 return false;
             }
+        }
+
+        private static async Task<string?> DetectImageMimeTypeAsync(
+            Stream stream,
+            CancellationToken cancellationToken)
+        {
+            var header = new byte[12];
+
+            var count = await stream.ReadAtLeastAsync(
+                header.AsMemory(),
+                header.Length,
+                false,
+                cancellationToken);
+
+            // JPEG
+            if (count >= 3 &&
+                header[0] == 0xFF &&
+                header[1] == 0xD8 &&
+                header[2] == 0xFF)
+            {
+                return "image/jpeg";
+            }
+
+            // PNG
+            if (count >= 8 &&
+                header[0] == 0x89 &&
+                header[1] == 0x50 &&
+                header[2] == 0x4E &&
+                header[3] == 0x47 &&
+                header[4] == 0x0D &&
+                header[5] == 0x0A &&
+                header[6] == 0x1A &&
+                header[7] == 0x0A)
+            {
+                return "image/png";
+            }
+
+            // GIF87a and GIF89a
+            if (count >= 6)
+            {
+                var signature = System.Text.Encoding.ASCII
+                    .GetString(header, 0, 6);
+
+                if (signature == "GIF87a" ||
+                    signature == "GIF89a")
+                {
+                    return "image/gif";
+                }
+            }
+
+            // WebP
+            if (count >= 12 &&
+                System.Text.Encoding.ASCII
+                    .GetString(header, 0, 4) == "RIFF" &&
+                System.Text.Encoding.ASCII
+                    .GetString(header, 8, 4) == "WEBP")
+            {
+                return "image/webp";
+            }
+
+            return null;
         }
 
         private static string GetSafeExtension(string fileName)
