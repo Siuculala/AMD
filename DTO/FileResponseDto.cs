@@ -1,4 +1,4 @@
-﻿using cw.Models;
+using cw.Models;
 
 namespace cw.DTOs
 {
@@ -10,6 +10,7 @@ namespace cw.DTOs
         public string MimeType { get; set; } = string.Empty;
         public long SizeBytes { get; set; }
         public bool IsImage { get; set; }
+        public bool IsPasswordProtected { get; set; }
         public DateTime CreatedAt { get; set; }
         public DateTime? ExpiresAt { get; set; }
         public int? MaxDownloads { get; set; }
@@ -25,6 +26,7 @@ namespace cw.DTOs
                 MimeType = file.MimeType,
                 SizeBytes = file.SizeBytes,
                 IsImage = file.IsImage,
+                IsPasswordProtected = !string.IsNullOrEmpty(file.PasswordHash),
                 CreatedAt = file.CreatedAt,
                 ExpiresAt = file.ExpiresAt,
                 MaxDownloads = file.MaxDownloads,

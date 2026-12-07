@@ -6,11 +6,16 @@ export async function uploadFile(
     file,
     expiration,
     downloadLimit,
-    onProgress
+    onProgress,
+    password = ""
 ) {
     const formData = new FormData();
 
     formData.append("file", file);
+
+    if (password) {
+        formData.append("password", password);
+    }
 
     if (expiration !== "never") {
         const expiresAt = new Date(
@@ -57,22 +62,45 @@ export async function getFileMetadata(code) {
     return response.data;
 }
 
-export async function previewFile(code) {
+function passwordHeaders(password) {
+    if (!password) {
+        return {};
+    }
+
+    const bytes = new TextEncoder().encode(password);
+
+    const encoded = btoa(
+        Array.from(
+            bytes,
+            byte => String.fromCharCode(byte)
+        ).join("")
+    );
+
+    return {
+        headers: {
+            "X-File-Password": encoded
+        }
+    };
+}
+
+export async function previewFile(code, password = "") {
     const response = await api.get(
         `/files/${encodeURIComponent(code)}/preview`,
         {
-            responseType: "blob"
+            responseType: "blob",
+            ...passwordHeaders(password)
         }
     );
 
     return response.data;
 }
 
-export async function downloadFile(code) {
+export async function downloadFile(code, password = "") {
     const response = await api.get(
         `/files/${encodeURIComponent(code)}/download`,
         {
-            responseType: "blob"
+            responseType: "blob",
+            ...passwordHeaders(password)
         }
     );
 

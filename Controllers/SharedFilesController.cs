@@ -1,3 +1,6 @@
+using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.RateLimiting;
+
 using System.Security.Cryptography;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -13,6 +16,8 @@ namespace cw.Controllers
     {
         private const long MaxFileSizeBytes = 10 * 1024 * 1024;
         private const string CodeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+
+        private readonly PasswordHasher<SharedFile> _passwordHasher = new();
 
         private readonly cwContext _context;
         private readonly IWebHostEnvironment _env;
@@ -68,6 +73,7 @@ namespace cw.Controllers
         }
 
         // GET /files/{code} - file metadata.
+        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
         [HttpGet("{code}")]
         public async Task<ActionResult<FileResponseDto>> GetByCode(string code)
         {
@@ -88,7 +94,8 @@ namespace cw.Controllers
             [FromForm] IFormFile file,
             [FromForm] DateTime? expiresAt,
             [FromForm] int? maxDownloads,
-            [FromHeader(Name = "X-Owner-Token")] string? ownerToken)
+            [FromHeader(Name = "X-Owner-Token")] string? ownerToken,
+            [FromForm] string? password = null)
         {
             if (file == null || file.Length == 0)
             {
@@ -103,6 +110,15 @@ namespace cw.Controllers
             if (maxDownloads.HasValue && maxDownloads.Value <= 0)
             {
                 return BadRequest(new { message = "maxDownloads must be greater than 0." });
+            }
+
+            if (password != null &&
+                (password.Length < 8 || password.Length > 128))
+            {
+                return BadRequest(new
+                {
+                    message = "Password must contain between 8 and 128 characters."
+                });
             }
 
             DateTime? expiresAtUtc = null;
@@ -194,6 +210,12 @@ namespace cw.Controllers
                     IsDeleted = false
                 };
 
+                if (password != null)
+                {
+                    sharedFile.PasswordHash =
+                        _passwordHasher.HashPassword(sharedFile, password);
+                }
+
                 _context.SharedFile.Add(sharedFile);
                 await _context.SaveChangesAsync(HttpContext.RequestAborted);
 
@@ -212,6 +234,8 @@ namespace cw.Controllers
         }
 
         // GET /files/{code}/preview - image preview.
+        [EnableRateLimiting("FileAccess")]
+        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
         [HttpGet("{code}/preview")]
         public async Task<IActionResult> Preview(string code)
         {
@@ -226,6 +250,16 @@ namespace cw.Controllers
                 return StatusCode(
                     StatusCodes.Status415UnsupportedMediaType,
                     new { message = "Preview is only supported for image files." });
+            }
+
+            if (!HasValidFilePassword(file))
+            {
+                return StatusCode(
+                    StatusCodes.Status403Forbidden,
+                    new
+                    {
+                        message = "A valid file password is required."
+                    });
             }
 
             if (!TryResolveStoragePath(file.StoragePath, out var fullPath))
@@ -278,6 +312,7 @@ namespace cw.Controllers
 
         // GET /files/{code}/download - atomic download reservation.
         [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+        [EnableRateLimiting("FileAccess")]
         [HttpGet("{code}/download")]
         public async Task<IActionResult> Download(string code)
         {
@@ -286,6 +321,16 @@ namespace cw.Controllers
             if (file == null)
             {
                 return NotFound();
+            }
+
+            if (!HasValidFilePassword(file))
+            {
+                return StatusCode(
+                    StatusCodes.Status403Forbidden,
+                    new
+                    {
+                        message = "A valid file password is required."
+                    });
             }
 
             if (!TryResolveStoragePath(file.StoragePath, out var fullPath))
@@ -404,6 +449,58 @@ namespace cw.Controllers
         }
 
         // --- Helper methods ---
+
+        private bool HasValidFilePassword(SharedFile file)
+        {
+            if (string.IsNullOrEmpty(file.PasswordHash))
+            {
+                return true;
+            }
+
+            var values = Request.Headers["X-File-Password"];
+
+            if (values.Count != 1)
+            {
+                return false;
+            }
+
+            var encoded = values[0];
+
+            if (string.IsNullOrEmpty(encoded) ||
+                encoded.Length > 1024)
+            {
+                return false;
+            }
+
+            try
+            {
+                var bytes = Convert.FromBase64String(encoded);
+
+                var password = new System.Text.UTF8Encoding(
+                    false, true).GetString(bytes);
+
+                if (password.Length < 8 || password.Length > 128)
+                {
+                    return false;
+                }
+
+                var result = _passwordHasher.VerifyHashedPassword(
+                    file,
+                    file.PasswordHash,
+                    password);
+
+                return result != PasswordVerificationResult.Failed;
+            }
+            catch (FormatException)
+            {
+                return false;
+            }
+            catch (System.Text.DecoderFallbackException)
+            {
+                return false;
+            }
+        }
+
 
         private string GetWebRootPath()
         {
