@@ -7,7 +7,8 @@ import FileSettings from "../components/FileSettings";
 import ShareResult from "../components/ShareResult";
 import UploadProgress from "../components/UploadProgress";
 
-import { saveMockFile } from "../mocks/mockFileStorage";
+import { uploadFile } from "../services/fileService";
+import { getApiErrorMessage } from "../utils/apiError";
 
 function UploadPage() {
     const [file, setFile] = useState(null);
@@ -15,6 +16,7 @@ function UploadPage() {
     const [downloadLimit, setDownloadLimit] = useState("10");
     const [result, setResult] = useState(null);
     const [isUploading, setIsUploading] = useState(false);
+    const [progress, setProgress] = useState(null);
     const [error, setError] = useState("");
 
     async function handleUpload(event) {
@@ -25,17 +27,26 @@ function UploadPage() {
         }
 
         setIsUploading(true);
+        setProgress(null);
         setError("");
 
         try {
-            const record = await saveMockFile(
+            const record = await uploadFile(
                 file,
                 expiration,
-                downloadLimit
+                downloadLimit,
+                setProgress
             );
 
+            if (!record?.code) {
+                setError(
+                    "The server did not return a valid share code."
+                );
+                return;
+            }
+
             const shareUrl =
-                `${window.location.origin}/f/${record.code}`;
+                `${window.location.origin}/f/${encodeURIComponent(record.code)}`;
 
             let autoCopied = false;
 
@@ -55,14 +66,11 @@ function UploadPage() {
             });
 
         } catch (err) {
-            console.error("Upload failed:", err);
-
-            setError(
-                "Unable to upload the file. Please try again."
-            );
+            setError(getApiErrorMessage(err));
 
         } finally {
             setIsUploading(false);
+            setProgress(null);
         }
     }
 
@@ -71,6 +79,7 @@ function UploadPage() {
         setExpiration("24");
         setDownloadLimit("10");
         setResult(null);
+        setProgress(null);
         setError("");
     }
 
@@ -91,8 +100,8 @@ function UploadPage() {
             {result ? (
                 <div className="upload-card">
                     <div className="upload-message" role="status">
-                        Demo mode: your file is stored locally
-                        in this browser, not on the server.
+                        Your file has been uploaded to the server
+                        and is ready to share.
                     </div>
 
                     <ShareResult
@@ -134,8 +143,12 @@ function UploadPage() {
 
                     {isUploading && (
                         <UploadProgress
-                            progress={null}
-                            label="Saving file locally..."
+                            progress={progress}
+                            label={
+                                progress === 100
+                                    ? "Processing file on server..."
+                                    : "Uploading file..."
+                            }
                         />
                     )}
 

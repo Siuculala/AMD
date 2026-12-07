@@ -17,22 +17,36 @@ import {
 } from "lucide-react";
 
 import {
-    getAllMockFiles,
-    deleteMockFile
-} from "../mocks/mockFileStorage";
+    getUploadHistory,
+    deleteFile
+} from "../services/fileService";
 
 import { formatFileSize } from "../utils/fileValidation";
+import { getApiErrorMessage } from "../utils/apiError";
+
+function parseServerDate(value) {
+    if (typeof value === "string") {
+        const hasTimezone =
+            /(?:Z|[+-]\d{2}:\d{2})$/i.test(value);
+
+        return new Date(
+            hasTimezone ? value : `${value}Z`
+        );
+    }
+
+    return new Date(value);
+}
 
 function getStatus(file, now) {
     if (
-        file.expiresAt !== null &&
-        now >= file.expiresAt
+        file.expiresAt != null &&
+        now >= parseServerDate(file.expiresAt).getTime()
     ) {
         return "Expired";
     }
 
     if (
-        file.maxDownloads !== null &&
+        file.maxDownloads != null &&
         file.downloadCount >= file.maxDownloads
     ) {
         return "Limit reached";
@@ -45,7 +59,9 @@ function HistoryPage() {
     const [files, setFiles] = useState([]);
     const [search, setSearch] = useState("");
     const [loading, setLoading] = useState(true);
+    const [loadFailed, setLoadFailed] = useState(false);
     const [copiedCode, setCopiedCode] = useState("");
+    const [deletingCode, setDeletingCode] = useState("");
     const [error, setError] = useState("");
     const [now, setNow] = useState(() => Date.now());
 
@@ -54,16 +70,25 @@ function HistoryPage() {
 
         async function loadFiles() {
             try {
-                const records = await getAllMockFiles();
+                const records = await getUploadHistory();
+
+                if (!Array.isArray(records)) {
+                    throw new Error("Invalid history response");
+                }
 
                 if (active) {
-                    setFiles(records);
+                    const sortedRecords = [...records].sort(
+                        (a, b) =>
+                            parseServerDate(b.createdAt).getTime() -
+                            parseServerDate(a.createdAt).getTime()
+                    );
+
+                    setFiles(sortedRecords);
                 }
             } catch (err) {
-                console.error(err);
-
                 if (active) {
-                    setError("Unable to load upload history.");
+                    setLoadFailed(true);
+                    setError(getApiErrorMessage(err));
                 }
             } finally {
                 if (active) {
@@ -86,7 +111,7 @@ function HistoryPage() {
 
     async function handleCopy(code) {
         const shareUrl =
-            `${window.location.origin}/f/${code}`;
+            `${window.location.origin}/f/${encodeURIComponent(code)}`;
 
         try {
             await navigator.clipboard.writeText(shareUrl);
@@ -98,6 +123,10 @@ function HistoryPage() {
     }
 
     async function handleDelete(code) {
+        if (deletingCode) {
+            return;
+        }
+
         const confirmed = window.confirm(
             "Are you sure you want to delete this file?"
         );
@@ -106,17 +135,27 @@ function HistoryPage() {
             return;
         }
 
+        setDeletingCode(code);
+        setError("");
+
         try {
-            await deleteMockFile(code);
+            await deleteFile(code);
 
             setFiles((previous) =>
-                previous.filter((file) => file.code !== code)
+                previous.filter(
+                    (file) => file.code !== code
+                )
             );
 
-            setError("");
+            setCopiedCode((previous) =>
+                previous === code ? "" : previous
+            );
+
         } catch (err) {
-            console.error(err);
-            setError("Unable to delete the file.");
+            setError(getApiErrorMessage(err));
+
+        } finally {
+            setDeletingCode("");
         }
     }
 
@@ -125,12 +164,13 @@ function HistoryPage() {
     ).length;
 
     const totalDownloads = files.reduce(
-        (total, file) => total + file.downloadCount,
+        (total, file) =>
+            total + (file.downloadCount ?? 0),
         0
     );
 
     const filteredFiles = files.filter((file) =>
-        file.fileName
+        file.originalFileName
             .toLowerCase()
             .includes(search.trim().toLowerCase())
     );
@@ -161,6 +201,7 @@ function HistoryPage() {
                         size={28}
                         className="active-stat-icon"
                     />
+
                     <span>Active Files</span>
                     <strong>{activeFiles}</strong>
                 </div>
@@ -212,22 +253,35 @@ function HistoryPage() {
 
                         <h3>Loading files...</h3>
                     </div>
+
+                ) : loadFailed ? (
+                    <div className="history-empty">
+                        <Files size={48} />
+
+                        <h3>Unable to load upload history</h3>
+
+                        <p>
+                            Please refresh the page to try again.
+                        </p>
+                    </div>
+
                 ) : filteredFiles.length === 0 ? (
                     <div className="history-empty">
                         <Files size={48} />
 
                         <h3>
-                            {search
+                            {search.trim()
                                 ? "No matching files"
                                 : "No files uploaded yet"}
                         </h3>
 
                         <p>
-                            {search
+                            {search.trim()
                                 ? "Try another search."
                                 : "Upload a file to get started."}
                         </p>
                     </div>
+
                 ) : (
                     filteredFiles.map((file) => {
                         const status = getStatus(file, now);
@@ -250,16 +304,16 @@ function HistoryPage() {
 
                                 <div className="history-file-info">
                                     <strong>
-                                        {file.fileName}
+                                        {file.originalFileName}
                                     </strong>
 
                                     <span>
-                                        {formatFileSize(file.fileSize)}
+                                        {formatFileSize(file.sizeBytes)}
                                     </span>
 
                                     <span>
                                         Uploaded:{" "}
-                                        {new Date(
+                                        {parseServerDate(
                                             file.createdAt
                                         ).toLocaleString()}
                                     </span>
@@ -268,7 +322,7 @@ function HistoryPage() {
                                         Downloads:{" "}
                                         {file.downloadCount}
                                         {" / "}
-                                        {file.maxDownloads === null
+                                        {file.maxDownloads == null
                                             ? "Unlimited"
                                             : file.maxDownloads}
                                     </span>
@@ -298,7 +352,7 @@ function HistoryPage() {
                                     </button>
 
                                     <a
-                                        href={`/f/${file.code}`}
+                                        href={`/f/${encodeURIComponent(file.code)}`}
                                         target="_blank"
                                         rel="noopener noreferrer"
                                         className="history-action"
@@ -313,22 +367,25 @@ function HistoryPage() {
                                         className="history-action delete-action"
                                         title="Delete file"
                                         aria-label="Delete file"
+                                        disabled={Boolean(deletingCode)}
                                         onClick={() =>
                                             handleDelete(file.code)
                                         }
                                     >
-                                        <Trash2 size={20} />
+                                        {deletingCode === file.code
+                                            ? (
+                                                <LoaderCircle
+                                                    size={20}
+                                                    className="spinner"
+                                                />
+                                            )
+                                            : <Trash2 size={20} />}
                                     </button>
                                 </div>
                             </div>
                         );
                     })
                 )}
-            </div>
-
-            <div className="upload-message">
-                Demo mode: upload history is stored
-                locally in this browser.
             </div>
         </section>
     );
