@@ -1,4 +1,4 @@
-﻿using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore;
 using cw.Models;
 
 namespace cw.Services
@@ -21,13 +21,14 @@ namespace cw.Services
 
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
-            // Dev: 1 phút cho dễ quan sát. Thật: 24 giờ như brief yêu cầu
+            // Keep the short development interval for verification; production runs daily.
             var interval = _env.IsDevelopment()
                 ? TimeSpan.FromMinutes(1)
                 : TimeSpan.FromHours(24);
 
             _logger.LogInformation(
-                "Cleanup service khởi động, chạy mỗi {Interval}", interval);
+                "Cleanup service started. Interval: {Interval}",
+                interval);
 
             while (!stoppingToken.IsCancellationRequested)
             {
@@ -35,68 +36,206 @@ namespace cw.Services
                 {
                     await CleanupAsync(stoppingToken);
                 }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    break;
+                }
                 catch (Exception ex)
                 {
-                    // Nuốt lỗi để job không chết hẳn, lần sau vẫn chạy tiếp
-                    _logger.LogError(ex, "Lỗi khi dọn file hết hạn");
+                    // Keep the hosted service alive; a later cycle can retry the work.
+                    _logger.LogError(ex, "An error occurred while cleaning up stored files.");
                 }
 
                 try
                 {
                     await Task.Delay(interval, stoppingToken);
                 }
-                catch (TaskCanceledException)
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
-                    break;   // app đang tắt, thoát êm
+                    break;
                 }
             }
         }
 
-        private async Task CleanupAsync(CancellationToken ct)
+        private async Task CleanupAsync(CancellationToken cancellationToken)
         {
-            // BackgroundService là singleton, DbContext là scoped
-            // → bắt buộc tạo scope riêng cho mỗi lần chạy
+            // BackgroundService is singleton while DbContext is scoped.
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<cwContext>();
-
             var now = DateTime.UtcNow;
 
-            var expired = await db.SharedFile
-                .Where(f => !f.IsDeleted &&
-                       ((f.ExpiresAt != null && f.ExpiresAt < now) ||
-                        (f.MaxDownloads != null && f.DownloadCount >= f.MaxDownloads)))
-                .ToListAsync(ct);
+            // Include already soft-deleted rows. They are the durable retry queue for
+            // physical file/thumbnail deletion failures from the API or an earlier cycle.
+            var filesToClean = await db.SharedFile
+                .Where(file =>
+                    file.IsDeleted ||
+                    (file.ExpiresAt != null && file.ExpiresAt < now) ||
+                    (file.MaxDownloads != null && file.DownloadCount >= file.MaxDownloads))
+                .ToListAsync(cancellationToken);
 
-            if (expired.Count == 0)
+            if (filesToClean.Count == 0)
             {
-                _logger.LogInformation("Không có file nào hết hạn");
+                _logger.LogInformation("No expired or pending-deletion files were found.");
                 return;
             }
 
-            var root = _env.WebRootPath
-                ?? Path.Combine(_env.ContentRootPath, "wwwroot");
-
-            foreach (var f in expired)
+            // Persist logical deletion before deleting any physical resource. If this
+            // database operation fails, no physical files are touched in this cycle.
+            var newlyMarkedCount = 0;
+            foreach (var file in filesToClean)
             {
-                // Xóa file vật lý TRƯỚC, đánh dấu database SAU
-                var path = Path.Combine(root, f.StoragePath);
-                if (File.Exists(path))
+                if (!file.IsDeleted)
                 {
-                    try
-                    {
-                        File.Delete(path);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "Không xóa được file {Path}", path);
-                    }
+                    file.IsDeleted = true;
+                    newlyMarkedCount++;
                 }
-
-                f.IsDeleted = true;
             }
 
-            await db.SaveChangesAsync(ct);
-            _logger.LogInformation("Đã dọn {Count} file hết hạn", expired.Count);
+            if (newlyMarkedCount > 0)
+            {
+                await db.SaveChangesAsync(cancellationToken);
+            }
+
+            var completedCount = 0;
+            var pendingCount = 0;
+
+            foreach (var file in filesToClean)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var originalDeleted = TryDeleteStoredFile(
+                    file.StoragePath,
+                    file.Id,
+                    "original file",
+                    isOptional: false,
+                    out var originalRemovedNow);
+
+                var thumbnailDeleted = TryDeleteStoredFile(
+                    file.ThumbnailPath,
+                    file.Id,
+                    "thumbnail",
+                    isOptional: true,
+                    out var thumbnailRemovedNow);
+
+                if (originalDeleted && thumbnailDeleted)
+                {
+                    if (originalRemovedNow || thumbnailRemovedNow)
+                    {
+                        completedCount++;
+                    }
+                }
+                else
+                {
+                    // Keep IsDeleted=true. The next cycle will retry both resources.
+                    pendingCount++;
+                }
+            }
+
+            if (newlyMarkedCount > 0 || completedCount > 0)
+            {
+                _logger.LogInformation(
+                    "Cleanup cycle completed. Newly marked: {NewlyMarked}; resources cleaned or already absent: {Completed}.",
+                    newlyMarkedCount,
+                    completedCount);
+            }
+
+            if (pendingCount > 0)
+            {
+                _logger.LogWarning(
+                    "Physical cleanup is still pending for {Count} file record(s). They will be retried in the next cycle.",
+                    pendingCount);
+            }
+        }
+
+        private bool TryDeleteStoredFile(
+            string? relativePath,
+            int fileId,
+            string resourceType,
+            bool isOptional,
+            out bool removedNow)
+        {
+            removedNow = false;
+
+            if (string.IsNullOrWhiteSpace(relativePath))
+            {
+                if (isOptional)
+                {
+                    return true;
+                }
+
+                _logger.LogWarning(
+                    "File record {FileId} has an empty storage path; physical cleanup cannot be completed.",
+                    fileId);
+                return false;
+            }
+
+            try
+            {
+                var fullPath = ResolveStoragePath(GetWebRootPath(), relativePath);
+
+                try
+                {
+                    _ = File.GetAttributes(fullPath);
+                }
+                catch (FileNotFoundException)
+                {
+                    return true;
+                }
+                catch (DirectoryNotFoundException)
+                {
+                    return true;
+                }
+
+                File.Delete(fullPath);
+                removedNow = true;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Unable to delete {ResourceType} for file record {FileId}. Cleanup will be retried.",
+                    resourceType,
+                    fileId);
+                return false;
+            }
+        }
+
+        private string GetWebRootPath()
+        {
+            return _env.WebRootPath ?? Path.Combine(_env.ContentRootPath, "wwwroot");
+        }
+
+        private static string ResolveStoragePath(string webRootPath, string relativePath)
+        {
+            if (string.IsNullOrWhiteSpace(relativePath) ||
+                Path.IsPathRooted(relativePath) ||
+                relativePath.Contains(':'))
+            {
+                throw new InvalidOperationException("Storage path must be a safe relative path.");
+            }
+
+            var segments = relativePath.Split(
+                new[] { '/', '\\' },
+                StringSplitOptions.RemoveEmptyEntries);
+
+            if (segments.Length == 0 || segments.Any(segment => segment is "." or ".."))
+            {
+                throw new InvalidOperationException("Storage path contains an invalid path segment.");
+            }
+
+            var root = Path.GetFullPath(webRootPath);
+            var candidate = Path.GetFullPath(Path.Combine(root, Path.Combine(segments)));
+            var relativeToRoot = Path.GetRelativePath(root, candidate);
+
+            if (relativeToRoot == ".." ||
+                relativeToRoot.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) ||
+                Path.IsPathRooted(relativeToRoot))
+            {
+                throw new InvalidOperationException("Storage path resolves outside the web root.");
+            }
+
+            return candidate;
         }
     }
 }

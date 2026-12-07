@@ -11,25 +11,32 @@ namespace cw.Controllers
     [ApiController]
     public class SharedFilesController : ControllerBase
     {
-        private const long MaxFileSizeBytes = 25 * 1024 * 1024; // limit 25 MB
+        private const long MaxFileSizeBytes = 25 * 1024 * 1024;
         private const string CodeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
 
         private readonly cwContext _context;
         private readonly IWebHostEnvironment _env;
+        private readonly ILogger<SharedFilesController> _logger;
 
-        public SharedFilesController(cwContext context, IWebHostEnvironment env)
+        public SharedFilesController(
+            cwContext context,
+            IWebHostEnvironment env,
+            ILogger<SharedFilesController> logger)
         {
             _context = context;
             _env = env;
+            _logger = logger;
         }
 
-        // 1. GET /files (History — restrict to send X-Owner-Token)
+        // GET /files - upload history for the supplied owner token.
         [HttpGet]
         public async Task<ActionResult<IEnumerable<FileResponseDto>>> GetHistory(
             [FromHeader(Name = "X-Owner-Token")] string? ownerToken)
         {
             if (string.IsNullOrWhiteSpace(ownerToken))
+            {
                 return BadRequest(new { message = "X-Owner-Token header is required." });
+            }
 
             var token = ownerToken.Trim();
 
@@ -41,33 +48,42 @@ namespace cw.Controllers
             return files.Select(FileResponseDto.FromEntity).ToList();
         }
 
-        // 2. GET /files/{code} (Metadata)
+        // GET /files/{code} - file metadata.
         [HttpGet("{code}")]
         public async Task<ActionResult<FileResponseDto>> GetByCode(string code)
         {
             var file = await FindActiveFileAsync(code);
-            if (file == null) return NotFound();
+            if (file == null)
+            {
+                return NotFound();
+            }
 
             return FileResponseDto.FromEntity(file);
         }
 
-        // 3. POST /files/upload (Upload multipart/form-data)
+        // POST /files/upload - multipart/form-data upload.
         [HttpPost("upload")]
         [Consumes("multipart/form-data")]
         public async Task<ActionResult<FileResponseDto>> Upload(
-            IFormFile file,
+            [FromForm] IFormFile file,
             [FromForm] DateTime? expiresAt,
             [FromForm] int? maxDownloads,
             [FromHeader(Name = "X-Owner-Token")] string? ownerToken)
         {
             if (file == null || file.Length == 0)
+            {
                 return BadRequest(new { message = "File is required and cannot be empty." });
+            }
 
             if (file.Length > MaxFileSizeBytes)
+            {
                 return BadRequest(new { message = "File exceeds the 25 MB limit." });
+            }
 
             if (maxDownloads.HasValue && maxDownloads.Value <= 0)
+            {
                 return BadRequest(new { message = "maxDownloads must be greater than 0." });
+            }
 
             DateTime? expiresAtUtc = null;
             if (expiresAt.HasValue)
@@ -77,107 +93,177 @@ namespace cw.Controllers
                     : expiresAt.Value.ToUniversalTime();
 
                 if (expiresAtUtc <= DateTime.UtcNow)
+                {
                     return BadRequest(new { message = "expiresAt must be in the future." });
+                }
             }
 
-            var normalizedToken = string.IsNullOrWhiteSpace(ownerToken) ? null : ownerToken.Trim();
+            var normalizedToken = string.IsNullOrWhiteSpace(ownerToken)
+                ? null
+                : ownerToken.Trim();
+
             if (normalizedToken != null && normalizedToken.Length > 100)
+            {
                 return BadRequest(new { message = "X-Owner-Token cannot exceed 100 characters." });
+            }
 
+            // Treat both Windows and Unix path separators as separators before taking the name.
+            var suppliedFileName = (file.FileName ?? string.Empty).Replace('\\', '/');
+            var originalFileName = Path.GetFileName(suppliedFileName);
+            if (string.IsNullOrWhiteSpace(originalFileName))
+            {
+                originalFileName = "unnamed";
+            }
 
-            var originalFileName = Path.GetFileName(file.FileName);
-            if (string.IsNullOrWhiteSpace(originalFileName)) originalFileName = "unnamed";
-            if (originalFileName.Length > 255) originalFileName = originalFileName[..255];
+            if (originalFileName.Length > 255)
+            {
+                originalFileName = originalFileName[..255];
+            }
 
             var mimeType = string.IsNullOrWhiteSpace(file.ContentType)
                 ? "application/octet-stream"
                 : file.ContentType;
-            if (mimeType.Length > 100) mimeType = mimeType[..100];
 
-            var isImage = mimeType.StartsWith("image/", StringComparison.OrdinalIgnoreCase);
-
-            var uploadsFolder = Path.Combine(GetWebRootPath(), "uploads");
-            Directory.CreateDirectory(uploadsFolder);
-
-            var extension = Path.GetExtension(originalFileName);
-            var savedFileName = $"{Guid.NewGuid():N}{extension}";
-            var fullPath = Path.Combine(uploadsFolder, savedFileName);
-
-            await using (var stream = new FileStream(fullPath, FileMode.Create))
+            if (mimeType.Length > 100)
             {
-                await file.CopyToAsync(stream);
+                mimeType = mimeType[..100];
             }
 
-            var sharedFile = new SharedFile
-            {
-                Code = await GenerateUniqueCodeAsync(),
-                OriginalFileName = originalFileName,
-                MimeType = mimeType,
-                SizeBytes = file.Length,
-                StoragePath = $"uploads/{savedFileName}", 
-                IsImage = isImage,
-                CreatedAt = DateTime.UtcNow,
-                ExpiresAt = expiresAtUtc,
-                MaxDownloads = maxDownloads,
-                DownloadCount = 0,
-                OwnerToken = normalizedToken,
-                IsDeleted = false
-            };
+            var isImage = mimeType.StartsWith("image/", StringComparison.OrdinalIgnoreCase);
+            var extension = GetSafeExtension(originalFileName);
+            var savedFileName = $"{Guid.NewGuid():N}{extension}";
+            var storagePath = $"uploads/{savedFileName}";
+            var fullPath = ResolveStoragePath(GetWebRootPath(), storagePath);
+            var uploadsFolder = Path.GetDirectoryName(fullPath)!;
 
-            _context.SharedFile.Add(sharedFile);
+            Directory.CreateDirectory(uploadsFolder);
+
+            // Generate the code before writing the file so a code-generation failure
+            // cannot leave an orphaned physical file.
+            var code = await GenerateUniqueCodeAsync();
 
             try
             {
-                await _context.SaveChangesAsync();
+                await using (var stream = new FileStream(
+                    fullPath,
+                    FileMode.CreateNew,
+                    FileAccess.Write,
+                    FileShare.None,
+                    bufferSize: 81920,
+                    options: FileOptions.Asynchronous))
+                {
+                    await file.CopyToAsync(stream, HttpContext.RequestAborted);
+                    await stream.FlushAsync(HttpContext.RequestAborted);
+                }
+
+                var sharedFile = new SharedFile
+                {
+                    Code = code,
+                    OriginalFileName = originalFileName,
+                    MimeType = mimeType,
+                    SizeBytes = file.Length,
+                    StoragePath = storagePath,
+                    IsImage = isImage,
+                    CreatedAt = DateTime.UtcNow,
+                    ExpiresAt = expiresAtUtc,
+                    MaxDownloads = maxDownloads,
+                    DownloadCount = 0,
+                    OwnerToken = normalizedToken,
+                    IsDeleted = false
+                };
+
+                _context.SharedFile.Add(sharedFile);
+                await _context.SaveChangesAsync(HttpContext.RequestAborted);
+
+                return CreatedAtAction(
+                    nameof(GetByCode),
+                    new { code = sharedFile.Code },
+                    FileResponseDto.FromEntity(sharedFile));
             }
             catch
             {
-                if (System.IO.File.Exists(fullPath))
-                    System.IO.File.Delete(fullPath);
+                // Roll back a partially written file or a file whose DB insert failed.
+                // If this cleanup also fails, log it for operational follow-up.
+                TryDeletePhysicalFile(fullPath, $"upload rollback for code {code}");
                 throw;
             }
-
-            var dto = FileResponseDto.FromEntity(sharedFile);
-            return CreatedAtAction(nameof(GetByCode), new { code = sharedFile.Code }, dto);
         }
 
-        // 4. GET /files/{code}/preview preview
+        // GET /files/{code}/preview - image preview.
         [HttpGet("{code}/preview")]
         public async Task<IActionResult> Preview(string code)
         {
-            // check if file still exist, expired yet and didn't max the quota
             var file = await FindActiveFileAsync(code);
-            if (file == null) return NotFound();
+            if (file == null)
+            {
+                return NotFound();
+            }
 
-            // allow only picture
             if (!file.IsImage)
-                return StatusCode(StatusCodes.Status415UnsupportedMediaType,
+            {
+                return StatusCode(
+                    StatusCodes.Status415UnsupportedMediaType,
                     new { message = "Preview is only supported for image files." });
+            }
 
-            var fullPath = Path.Combine(GetWebRootPath(), file.StoragePath);
-            if (!System.IO.File.Exists(fullPath)) return NotFound();
+            if (!TryResolveStoragePath(file.StoragePath, out var fullPath))
+            {
+                return NotFound();
+            }
+
+            try
+            {
+                _ = System.IO.File.GetAttributes(fullPath);
+            }
+            catch (FileNotFoundException)
+            {
+                return NotFound();
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return NotFound();
+            }
 
             return PhysicalFile(fullPath, file.MimeType);
         }
+
+        // GET /files/{code}/download - download and increment DownloadCount.
         [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
-        // 5. GET /files/{code}/download + DownloadCount
         [HttpGet("{code}/download")]
         public async Task<IActionResult> Download(string code)
         {
             var file = await FindActiveFileAsync(code);
-            if (file == null) return NotFound();
+            if (file == null)
+            {
+                return NotFound();
+            }
 
-            var fullPath = Path.Combine(GetWebRootPath(), file.StoragePath);
-            if (!System.IO.File.Exists(fullPath)) return NotFound();
+            if (!TryResolveStoragePath(file.StoragePath, out var fullPath))
+            {
+                return NotFound();
+            }
 
-            // check if file's exist the increase downloaded
+            try
+            {
+                _ = System.IO.File.GetAttributes(fullPath);
+            }
+            catch (FileNotFoundException)
+            {
+                return NotFound();
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return NotFound();
+            }
+
             file.DownloadCount++;
             await _context.SaveChangesAsync();
 
             return PhysicalFile(fullPath, file.MimeType, file.OriginalFileName);
         }
 
-        // 6. DELETE /files/{code} (Soft Delete — check X-Owner-Token)
+        // DELETE /files/{code} - logical delete first, then physical cleanup.
+        // IsDeleted also acts as a durable retry marker for the cleanup worker.
         [HttpDelete("{code}")]
         public async Task<IActionResult> Delete(
             string code,
@@ -186,34 +272,56 @@ namespace cw.Controllers
             var file = await _context.SharedFile
                 .FirstOrDefaultAsync(f => f.Code == code && !f.IsDeleted);
 
-            if (file == null) return NotFound();
+            if (file == null)
+            {
+                return NotFound();
+            }
 
             var token = ownerToken?.Trim();
             if (string.IsNullOrWhiteSpace(file.OwnerToken) || file.OwnerToken != token)
             {
-                return StatusCode(StatusCodes.Status403Forbidden,
+                return StatusCode(
+                    StatusCodes.Status403Forbidden,
                     new { message = "Invalid or missing X-Owner-Token." });
             }
 
-            var fullPath = Path.Combine(GetWebRootPath(), file.StoragePath);
-            if (System.IO.File.Exists(fullPath))
-            {
-                System.IO.File.Delete(fullPath);
-            }
-
-
+            // Persist logical deletion before touching the filesystem. If the DB write
+            // fails, the physical files remain intact. If file deletion fails, the
+            // cleanup service retries because this row remains IsDeleted = true.
             file.IsDeleted = true;
             await _context.SaveChangesAsync();
 
+            var originalDeleted = TryDeleteStoredFile(
+                file.StoragePath,
+                file.Code,
+                "original file",
+                isOptional: false);
+
+            var thumbnailDeleted = TryDeleteStoredFile(
+                file.ThumbnailPath,
+                file.Code,
+                "thumbnail",
+                isOptional: true);
+
+            if (!originalDeleted || !thumbnailDeleted)
+            {
+                _logger.LogWarning(
+                    "File {Code} was logically deleted, but physical cleanup is pending and will be retried.",
+                    file.Code);
+            }
+
+            // Preserve the existing API contract: successful logical deletion returns 204.
             return NoContent();
         }
 
-        // store POST /files old for test cw.http of Hùng (201 / 409) still working
+        // Legacy POST /files endpoint retained for existing cw.http tests/compatibility.
         [HttpPost]
         public async Task<ActionResult<FileResponseDto>> Create(SharedFile sharedfile)
         {
             if (await _context.SharedFile.AnyAsync(f => f.Code == sharedfile.Code))
+            {
                 return Conflict(new { message = $"Code '{sharedfile.Code}' already exists." });
+            }
 
             sharedfile.CreatedAt = DateTime.UtcNow;
             sharedfile.DownloadCount = 0;
@@ -231,14 +339,132 @@ namespace cw.Controllers
                 return Conflict(new { message = $"Code '{sharedfile.Code}' already exists." });
             }
 
-            return CreatedAtAction(nameof(GetByCode), new { code = sharedfile.Code }, FileResponseDto.FromEntity(sharedfile));
+            return CreatedAtAction(
+                nameof(GetByCode),
+                new { code = sharedfile.Code },
+                FileResponseDto.FromEntity(sharedfile));
         }
 
-        // --- Helper Methods  ---
+        // --- Helper methods ---
 
         private string GetWebRootPath()
         {
             return _env.WebRootPath ?? Path.Combine(_env.ContentRootPath, "wwwroot");
+        }
+
+        private bool TryResolveStoragePath(string? relativePath, out string fullPath)
+        {
+            fullPath = string.Empty;
+
+            try
+            {
+                if (string.IsNullOrWhiteSpace(relativePath))
+                {
+                    throw new InvalidOperationException("Storage path is empty.");
+                }
+
+                fullPath = ResolveStoragePath(GetWebRootPath(), relativePath);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Invalid or unsafe storage path encountered.");
+                return false;
+            }
+        }
+
+        private static string ResolveStoragePath(string webRootPath, string relativePath)
+        {
+            if (string.IsNullOrWhiteSpace(relativePath) ||
+                Path.IsPathRooted(relativePath) ||
+                relativePath.Contains(':'))
+            {
+                throw new InvalidOperationException("Storage path must be a safe relative path.");
+            }
+
+            var segments = relativePath.Split(
+                new[] { '/', '\\' },
+                StringSplitOptions.RemoveEmptyEntries);
+
+            if (segments.Length == 0 || segments.Any(segment => segment is "." or ".."))
+            {
+                throw new InvalidOperationException("Storage path contains an invalid path segment.");
+            }
+
+            var root = Path.GetFullPath(webRootPath);
+            var candidate = Path.GetFullPath(Path.Combine(root, Path.Combine(segments)));
+            var relativeToRoot = Path.GetRelativePath(root, candidate);
+
+            if (relativeToRoot == ".." ||
+                relativeToRoot.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) ||
+                Path.IsPathRooted(relativeToRoot))
+            {
+                throw new InvalidOperationException("Storage path resolves outside the web root.");
+            }
+
+            return candidate;
+        }
+
+        private bool TryDeleteStoredFile(
+            string? relativePath,
+            string code,
+            string resourceType,
+            bool isOptional)
+        {
+            if (string.IsNullOrWhiteSpace(relativePath))
+            {
+                return isOptional;
+            }
+
+            if (!TryResolveStoragePath(relativePath, out var fullPath))
+            {
+                return false;
+            }
+
+            return TryDeletePhysicalFile(fullPath, $"{resourceType} for code {code}");
+        }
+
+        private bool TryDeletePhysicalFile(string fullPath, string description)
+        {
+            try
+            {
+                try
+                {
+                    _ = System.IO.File.GetAttributes(fullPath);
+                }
+                catch (FileNotFoundException)
+                {
+                    return true;
+                }
+                catch (DirectoryNotFoundException)
+                {
+                    return true;
+                }
+
+                System.IO.File.Delete(fullPath);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Unable to delete {Description} at {Path}.", description, fullPath);
+                return false;
+            }
+        }
+
+        private static string GetSafeExtension(string fileName)
+        {
+            var extension = Path.GetExtension(fileName);
+            if (string.IsNullOrEmpty(extension) || extension.Length > 16)
+            {
+                return string.Empty;
+            }
+
+            if (extension.Skip(1).Any(character => !char.IsAsciiLetterOrDigit(character)))
+            {
+                return string.Empty;
+            }
+
+            return extension.ToLowerInvariant();
         }
 
         private async Task<SharedFile?> FindActiveFileAsync(string code)
@@ -246,9 +472,20 @@ namespace cw.Controllers
             var file = await _context.SharedFile
                 .FirstOrDefaultAsync(f => f.Code == code && !f.IsDeleted);
 
-            if (file == null) return null;
-            if (file.ExpiresAt.HasValue && file.ExpiresAt.Value < DateTime.UtcNow) return null;
-            if (file.MaxDownloads.HasValue && file.DownloadCount >= file.MaxDownloads.Value) return null;
+            if (file == null)
+            {
+                return null;
+            }
+
+            if (file.ExpiresAt.HasValue && file.ExpiresAt.Value < DateTime.UtcNow)
+            {
+                return null;
+            }
+
+            if (file.MaxDownloads.HasValue && file.DownloadCount >= file.MaxDownloads.Value)
+            {
+                return null;
+            }
 
             return file;
         }
