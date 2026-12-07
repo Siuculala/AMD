@@ -15,8 +15,10 @@ import {
     screen,
     fireEvent,
     cleanup,
-    waitFor
+    act
 } from "@testing-library/react";
+
+import "@testing-library/jest-dom/vitest";
 
 import {
     MemoryRouter,
@@ -24,68 +26,71 @@ import {
     Route
 } from "react-router-dom";
 
-import "@testing-library/jest-dom/vitest";
-
 import DownloadPage from "./DownloadPage";
 
 import {
-    getMockFile,
-    consumeMockDownload
-} from "../mocks/mockFileStorage";
+    getFileMetadata,
+    previewFile,
+    downloadFile
+} from "../services/fileService";
 
-vi.mock("../mocks/mockFileStorage", () => ({
-    getMockFile: vi.fn(),
-    consumeMockDownload: vi.fn()
+vi.mock("../services/fileService", () => ({
+    getFileMetadata: vi.fn(),
+    previewFile: vi.fn(),
+    downloadFile: vi.fn()
 }));
 
 const createObjectURL = vi.fn();
 const revokeObjectURL = vi.fn();
 
-function createRecord(overrides = {}) {
-    const file = new File(
-        ["Hello FileShare"],
-        "example.txt",
-        { type: "text/plain" }
-    );
+const previewBlob = new Blob(
+    ["Preview content"],
+    { type: "image/png" }
+);
 
+const downloadBlob = new Blob(
+    ["Download content"],
+    { type: "image/png" }
+);
+
+function createRecord(overrides = {}) {
     return {
+        id: 1,
         code: "test123",
-        file,
-        fileName: file.name,
-        fileSize: file.size,
-        fileType: file.type,
-        createdAt: Date.now(),
-        expiresAt: Date.now() + 86400000,
-        maxDownloads: 10,
+        originalFileName: "example.png",
+        mimeType: "image/png",
+        sizeBytes: 2048,
+        isImage: true,
+        createdAt: new Date().toISOString(),
+        expiresAt: new Date(
+            Date.now() + 86400000
+        ).toISOString(),
+        maxDownloads: 5,
         downloadCount: 0,
         ...overrides
     };
 }
 
-function renderPage() {
-    return render(
-        <MemoryRouter initialEntries={["/f/test123"]}>
-            <Routes>
-                <Route
-                    path="/f/:code"
-                    element={<DownloadPage />}
-                />
-            </Routes>
-        </MemoryRouter>
-    );
-}
-
-function getDownloadButton() {
-    return screen.getByRole("button", {
-        name: "Download File"
-    });
-}
-
 beforeEach(() => {
     vi.resetAllMocks();
 
-    createObjectURL.mockReturnValue(
-        "blob:http://localhost/test-file"
+    getFileMetadata.mockResolvedValue(
+        createRecord()
+    );
+
+    previewFile.mockResolvedValue(
+        previewBlob
+    );
+
+    downloadFile.mockResolvedValue(
+        downloadBlob
+    );
+
+    createObjectURL.mockImplementation(
+        (blob) =>
+            blob === previewBlob
+                ? "blob:preview"
+                : "blob:download"
     );
 
     vi.stubGlobal(
@@ -96,27 +101,70 @@ beforeEach(() => {
         }
     );
 
-    getMockFile.mockResolvedValue(
-        createRecord()
-    );
-
     vi.spyOn(
         HTMLAnchorElement.prototype,
         "click"
-    ).mockImplementation(() => { });
+    ).mockImplementation(() => {});
 });
 
 afterEach(() => {
     cleanup();
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
 });
 
-describe("DownloadPage", () => {
+function renderPage(code = "test123") {
+    return render(
+        <MemoryRouter
+            initialEntries={[`/f/${code}`]}
+        >
+            <Routes>
+                <Route
+                    path="/f/:code"
+                    element={<DownloadPage />}
+                />
 
-    it("should display a loading state", () => {
-        getMockFile.mockImplementation(
-            () => new Promise(() => { })
+                <Route
+                    path="/"
+                    element={<h1>Upload Page</h1>}
+                />
+            </Routes>
+        </MemoryRouter>
+    );
+}
+
+async function waitForFile() {
+    return screen.findByRole("button", {
+        name: "Download File"
+    });
+}
+
+async function clickDownload() {
+    const button = screen.getByRole("button", {
+        name: "Download File"
+    });
+
+    vi.useFakeTimers();
+
+    try {
+        await act(async () => {
+            fireEvent.click(button);
+        });
+
+        act(() => {
+            vi.advanceTimersByTime(1000);
+        });
+    } finally {
+        vi.useRealTimers();
+    }
+}
+
+describe("DownloadPage API Integration", () => {
+
+    it("should display the loading state", () => {
+        getFileMetadata.mockImplementation(
+            () => new Promise(() => {})
         );
 
         renderPage();
@@ -124,13 +172,26 @@ describe("DownloadPage", () => {
         expect(
             screen.getByText("Loading file...")
         ).toBeInTheDocument();
+
+        expect(getFileMetadata)
+            .toHaveBeenCalledWith("test123");
     });
 
-    it("should display available file information", async () => {
+    it("should display file metadata from the server", async () => {
         renderPage();
 
+        await waitForFile();
+
         expect(
-            await screen.findByText("example.txt")
+            screen.getByText("example.png")
+        ).toBeInTheDocument();
+
+        expect(
+            screen.getByText("2.00 KB")
+        ).toBeInTheDocument();
+
+        expect(
+            screen.getByText("image/png")
         ).toBeInTheDocument();
 
         expect(
@@ -138,53 +199,93 @@ describe("DownloadPage", () => {
         ).toBeInTheDocument();
 
         expect(
-            screen.getByText("10 / 10")
+            screen.getByText("5 / 5")
         ).toBeInTheDocument();
-
-        expect(
-            screen.getByText("Preview not available")
-        ).toBeInTheDocument();
-
-        expect(getDownloadButton()).toBeEnabled();
-
-        expect(getMockFile)
-            .toHaveBeenCalledWith("test123");
     });
 
-    it("should display an image preview", async () => {
-        const image = new File(
-            ["image content"],
-            "example.png",
-            { type: "image/png" }
+    it("should retrieve and display an image preview", async () => {
+        renderPage();
+
+        const image = await screen.findByRole(
+            "img",
+            {
+                name: "example.png"
+            }
         );
 
-        getMockFile.mockResolvedValue(
+        expect(previewFile)
+            .toHaveBeenCalledWith("test123");
+
+        expect(createObjectURL)
+            .toHaveBeenCalledTimes(1);
+
+        expect(
+            createObjectURL.mock.calls[0][0]
+        ).toBe(previewBlob);
+
+        expect(image)
+            .toHaveAttribute(
+                "src",
+                "blob:preview"
+            );
+
+        expect(downloadFile)
+            .not.toHaveBeenCalled();
+    });
+
+    it("should not request a preview for non-image files", async () => {
+        getFileMetadata.mockResolvedValue(
             createRecord({
-                file: image,
-                fileName: image.name,
-                fileSize: image.size,
-                fileType: image.type
+                originalFileName: "report.pdf",
+                mimeType: "application/pdf",
+                isImage: false
             })
         );
 
         renderPage();
 
-        const preview = await screen.findByRole(
-            "img",
-            { name: "example.png" }
-        );
+        await waitForFile();
 
-        expect(preview).toHaveAttribute(
-            "src",
-            "blob:http://localhost/test-file"
-        );
+        expect(
+            screen.getByText("report.pdf")
+        ).toBeInTheDocument();
 
-        expect(createObjectURL)
-            .toHaveBeenCalledWith(image);
+        expect(
+            screen.getByText(
+                "Preview not available"
+            )
+        ).toBeInTheDocument();
+
+        expect(previewFile)
+            .not.toHaveBeenCalled();
+
+        expect(
+            screen.queryByRole("img")
+        ).not.toBeInTheDocument();
     });
 
-    it("should display unlimited download settings", async () => {
-        getMockFile.mockResolvedValue(
+    it("should allow downloading when image preview fails", async () => {
+        previewFile.mockRejectedValue({
+            response: {
+                status: 415
+            }
+        });
+
+        renderPage();
+
+        const button = await waitForFile();
+
+        expect(
+            screen.getByText(
+                "Preview not available"
+            )
+        ).toBeInTheDocument();
+
+        expect(button).toBeEnabled();
+    });
+
+    it("should display unlimited expiration and downloads", async () => {
+        getFileMetadata.mockResolvedValue(
             createRecord({
                 expiresAt: null,
                 maxDownloads: null
@@ -193,39 +294,23 @@ describe("DownloadPage", () => {
 
         renderPage();
 
-        expect(
-            await screen.findByText("Unlimited")
-        ).toBeInTheDocument();
+        await waitForFile();
 
         expect(
             screen.getByText("Never")
         ).toBeInTheDocument();
+
+        expect(
+            screen.getByText("Unlimited")
+        ).toBeInTheDocument();
     });
 
-    it("should handle a missing file", async () => {
-        getMockFile.mockResolvedValue(null);
-
-        renderPage();
-
-        expect(
-            await screen.findByText("File Unavailable")
-        ).toBeInTheDocument();
-
-        expect(
-            screen.getByText("This file does not exist.")
-        ).toBeInTheDocument();
-
-        expect(
-            screen.queryByRole("button", {
-                name: "Download File"
-            })
-        ).not.toBeInTheDocument();
-    });
-
-    it("should handle an expired file", async () => {
-        getMockFile.mockResolvedValue(
+    it("should display an expired file state", async () => {
+        getFileMetadata.mockResolvedValue(
             createRecord({
-                expiresAt: Date.now() - 1000
+                expiresAt: new Date(
+                    Date.now() - 60000
+                ).toISOString()
             })
         );
 
@@ -236,13 +321,22 @@ describe("DownloadPage", () => {
                 "This file has expired."
             )
         ).toBeInTheDocument();
+
+        expect(
+            screen.queryByRole("button", {
+                name: "Download File"
+            })
+        ).not.toBeInTheDocument();
+
+        expect(previewFile)
+            .not.toHaveBeenCalled();
     });
 
-    it("should block files with no downloads remaining", async () => {
-        getMockFile.mockResolvedValue(
+    it("should display an exhausted download limit", async () => {
+        getFileMetadata.mockResolvedValue(
             createRecord({
-                maxDownloads: 1,
-                downloadCount: 1
+                maxDownloads: 5,
+                downloadCount: 5
             })
         );
 
@@ -261,73 +355,153 @@ describe("DownloadPage", () => {
         ).not.toBeInTheDocument();
     });
 
-    it("should handle file loading errors", async () => {
-        getMockFile.mockRejectedValue(
-            new Error("Storage error")
-        );
-
-        vi.spyOn(console, "error")
-            .mockImplementation(() => { });
+    it("should handle unavailable files returned by HTTP 404", async () => {
+        getFileMetadata.mockRejectedValue({
+            response: {
+                status: 404
+            }
+        });
 
         renderPage();
 
         expect(
             await screen.findByText(
-                "Unable to load this file."
+                "File Unavailable"
             )
         ).toBeInTheDocument();
+
+        expect(
+            screen.getByText(
+                "This file does not exist, has expired, or has reached its download limit."
+            )
+        ).toBeInTheDocument();
+
+        expect(
+            screen.getByRole("link", {
+                name: "Upload a New File"
+            })
+        ).toHaveAttribute("href", "/");
+
+        expect(previewFile)
+            .not.toHaveBeenCalled();
     });
 
-    it("should download a file and update remaining downloads", async () => {
-        consumeMockDownload.mockResolvedValue({
-            status: "available",
-            record: createRecord({
-                downloadCount: 1
-            })
+    it("should handle HTTP 410 responses", async () => {
+        getFileMetadata.mockRejectedValue({
+            response: {
+                status: 410
+            }
         });
 
         renderPage();
 
-        await screen.findByText("example.txt");
+        expect(
+            await screen.findByText(
+                "This file has expired."
+            )
+        ).toBeInTheDocument();
+    });
 
-        fireEvent.click(getDownloadButton());
+    it("should handle network errors when loading metadata", async () => {
+        getFileMetadata.mockRejectedValue(
+            new Error("Network error")
+        );
+
+        renderPage();
 
         expect(
-            await screen.findByText("9 / 10")
+            await screen.findByText(
+                "Unable to connect to the server."
+            )
         ).toBeInTheDocument();
 
-        expect(consumeMockDownload)
+        expect(
+            screen.getByText("File Unavailable")
+        ).toBeInTheDocument();
+    });
+
+    it("should download a file and refresh its server download count", async () => {
+        getFileMetadata
+            .mockResolvedValueOnce(
+                createRecord({
+                    downloadCount: 0
+                })
+            )
+            .mockResolvedValueOnce(
+                createRecord({
+                    downloadCount: 1
+                })
+            );
+
+        renderPage();
+
+        await waitForFile();
+
+        await clickDownload();
+
+        expect(downloadFile)
+            .toHaveBeenCalledTimes(1);
+
+        expect(downloadFile)
             .toHaveBeenCalledWith("test123");
+
+        expect(createObjectURL)
+            .toHaveBeenCalledTimes(2);
+
+        expect(
+            createObjectURL.mock.calls[0][0]
+        ).toBe(previewBlob);
+
+        expect(
+            createObjectURL.mock.calls[1][0]
+        ).toBe(downloadBlob);
 
         expect(
             HTMLAnchorElement.prototype.click
         ).toHaveBeenCalledTimes(1);
+
+        const link =
+            HTMLAnchorElement.prototype.click
+                .mock.instances[0];
+
+        expect(link.download)
+            .toBe("example.png");
+
+        expect(link.href)
+            .toBe("blob:download");
+
+        expect(getFileMetadata)
+            .toHaveBeenCalledTimes(2);
+
+        expect(
+            screen.getByText("4 / 5")
+        ).toBeInTheDocument();
+
+        expect(revokeObjectURL)
+            .toHaveBeenCalledWith(
+                "blob:download"
+            );
     });
 
-    it("should block further downloads after the last download", async () => {
-        getMockFile.mockResolvedValue(
+    it("should disable further downloads after the last allowed download", async () => {
+        getFileMetadata.mockResolvedValue(
             createRecord({
                 maxDownloads: 1,
                 downloadCount: 0
             })
         );
 
-        consumeMockDownload.mockResolvedValue({
-            status: "available",
-            record: createRecord({
-                maxDownloads: 1,
-                downloadCount: 1
-            })
-        });
-
         renderPage();
 
-        await screen.findByText("example.txt");
+        await waitForFile();
 
-        fireEvent.click(getDownloadButton());
+        await clickDownload();
+
+        expect(downloadFile)
+            .toHaveBeenCalledTimes(1);
 
         expect(
-            await screen.findByText(
+            screen.getByText(
                 "Download limit reached."
             )
         ).toBeInTheDocument();
@@ -339,63 +513,123 @@ describe("DownloadPage", () => {
         ).not.toBeInTheDocument();
     });
 
-    it("should reject a download that becomes unavailable", async () => {
-        consumeMockDownload.mockResolvedValue({
-            status: "expired"
+    it("should handle files becoming unavailable during a download", async () => {
+        downloadFile.mockRejectedValue({
+            response: {
+                status: 404
+            }
         });
 
         renderPage();
 
-        await screen.findByText("example.txt");
+        await waitForFile();
 
-        fireEvent.click(getDownloadButton());
+        expect(createObjectURL)
+            .toHaveBeenCalledTimes(1);
 
         expect(
-            await screen.findByText(
-                "This file has expired."
-            )
+            createObjectURL.mock.calls[0][0]
+        ).toBe(previewBlob);
+
+        createObjectURL.mockClear();
+
+        await clickDownload();
+
+        expect(downloadFile)
+            .toHaveBeenCalledTimes(1);
+
+        expect(downloadFile)
+            .toHaveBeenCalledWith("test123");
+
+        expect(
+            screen.getByText("File Unavailable")
         ).toBeInTheDocument();
 
         expect(
             HTMLAnchorElement.prototype.click
         ).not.toHaveBeenCalled();
+
+        expect(createObjectURL)
+            .not.toHaveBeenCalled();
+
+        expect(
+            screen.queryByRole("button", {
+                name: "Download File"
+            })
+        ).not.toBeInTheDocument();
     });
 
-    it("should handle download errors", async () => {
-        consumeMockDownload.mockRejectedValue(
-            new Error("Download failed")
-        );
-
-        vi.spyOn(console, "error")
-            .mockImplementation(() => { });
+    it("should handle server errors without decreasing the download count", async () => {
+        downloadFile.mockRejectedValue({
+            response: {
+                status: 500
+            }
+        });
 
         renderPage();
 
-        await screen.findByText("example.txt");
+        await waitForFile();
 
-        fireEvent.click(getDownloadButton());
+        await clickDownload();
 
         expect(
-            await screen.findByRole("alert")
+            screen.getByRole("alert")
         ).toHaveTextContent(
-            "Unable to download the file. Please try again."
+            "Server error. Please try again later."
         );
 
-        await waitFor(() => {
-            expect(getDownloadButton()).toBeEnabled();
-        });
+        expect(
+            screen.getByText("5 / 5")
+        ).toBeInTheDocument();
+
+        expect(
+            screen.getByRole("button", {
+                name: "Download File"
+            })
+        ).toBeEnabled();
     });
 
-    it("should release the object URL when unmounted", async () => {
+    it("should handle a file becoming unavailable during metadata refresh", async () => {
+        getFileMetadata
+            .mockResolvedValueOnce(
+                createRecord()
+            )
+            .mockRejectedValueOnce({
+                response: {
+                    status: 404
+                }
+            });
+
+        renderPage();
+
+        await waitForFile();
+
+        await clickDownload();
+
+        expect(downloadFile)
+            .toHaveBeenCalledTimes(1);
+
+        expect(
+            HTMLAnchorElement.prototype.click
+        ).toHaveBeenCalledTimes(1);
+
+        expect(
+            screen.getByText("File Unavailable")
+        ).toBeInTheDocument();
+    });
+
+    it("should revoke the image preview URL when leaving the page", async () => {
         const { unmount } = renderPage();
 
-        await screen.findByText("example.txt");
+        await screen.findByRole("img", {
+            name: "example.png"
+        });
 
         unmount();
 
         expect(revokeObjectURL)
             .toHaveBeenCalledWith(
-                "blob:http://localhost/test-file"
+                "blob:preview"
             );
     });
 

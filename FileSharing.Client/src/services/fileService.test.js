@@ -6,7 +6,8 @@ import {
     it,
     expect,
     vi,
-    beforeEach
+    beforeEach,
+    afterEach
 } from "vitest";
 
 import { File } from "node:buffer";
@@ -30,8 +31,26 @@ vi.mock("./api", () => ({
     }
 }));
 
+vi.mock("../utils/ownerToken", () => ({
+    getOwnerToken: () => "test-owner-token"
+}));
+
+const ownerHeaders = {
+    headers: {
+        "X-Owner-Token": "test-owner-token"
+    }
+};
+
 beforeEach(() => {
     vi.resetAllMocks();
+
+    vi.spyOn(Date, "now").mockReturnValue(
+        Date.parse("2026-12-06T12:00:00Z")
+    );
+});
+
+afterEach(() => {
+    vi.restoreAllMocks();
 });
 
 function createTestFile() {
@@ -44,12 +63,14 @@ function createTestFile() {
 
 describe("File API Service", () => {
 
-    it("should upload a file with correct settings", async () => {
+    it("should upload a file with correct settings and owner token", async () => {
         const file = createTestFile();
 
         const response = {
             code: "test123",
-            fileName: "example.txt"
+            originalFileName: "example.txt",
+            sizeBytes: file.size,
+            mimeType: "text/plain"
         };
 
         api.post.mockResolvedValue({
@@ -68,7 +89,7 @@ describe("File API Service", () => {
         const [url, formData, config] =
             api.post.mock.calls[0];
 
-        expect(url).toBe("/files");
+        expect(url).toBe("/files/upload");
 
         expect(formData)
             .toBeInstanceOf(FormData);
@@ -79,11 +100,17 @@ describe("File API Service", () => {
         expect(formData.get("file").size)
             .toBe(file.size);
 
-        expect(formData.get("expirationHours"))
-            .toBe("24");
+        expect(formData.get("expiresAt"))
+            .toBe("2026-12-07T12:00:00.000Z");
 
         expect(formData.get("maxDownloads"))
             .toBe("10");
+
+        expect(formData.has("expirationHours"))
+            .toBe(false);
+
+        expect(config.headers["X-Owner-Token"])
+            .toBe("test-owner-token");
 
         expect(config.onUploadProgress)
             .toBeTypeOf("function");
@@ -105,7 +132,7 @@ describe("File API Service", () => {
         const formData =
             api.post.mock.calls[0][1];
 
-        expect(formData.has("expirationHours"))
+        expect(formData.has("expiresAt"))
             .toBe(false);
 
         expect(formData.has("maxDownloads"))
@@ -117,7 +144,7 @@ describe("File API Service", () => {
 
         api.post.mockImplementation(
             async (url, data, config) => {
-                expect(url).toBe("/files");
+                expect(url).toBe("/files/upload");
                 expect(data).toBeInstanceOf(FormData);
 
                 config.onUploadProgress({
@@ -205,8 +232,10 @@ describe("File API Service", () => {
     it("should retrieve file metadata", async () => {
         const metadata = {
             code: "test123",
-            fileName: "example.txt",
-            fileSize: 1024
+            originalFileName: "example.txt",
+            sizeBytes: 1024,
+            mimeType: "text/plain",
+            downloadCount: 0
         };
 
         api.get.mockResolvedValue({
@@ -219,7 +248,7 @@ describe("File API Service", () => {
 
         expect(api.get)
             .toHaveBeenCalledWith(
-                "/files/test123/metadata"
+                "/files/test123"
             );
 
         expect(result).toEqual(metadata);
@@ -264,18 +293,18 @@ describe("File API Service", () => {
 
         expect(api.get)
             .toHaveBeenCalledWith(
-                "/files/test123",
+                "/files/test123/download",
                 { responseType: "blob" }
             );
 
         expect(result).toBe(blob);
     });
 
-    it("should retrieve upload history", async () => {
+    it("should retrieve upload history with owner token", async () => {
         const files = [
             {
                 code: "test123",
-                fileName: "example.txt"
+                originalFileName: "example.txt"
             }
         ];
 
@@ -286,14 +315,18 @@ describe("File API Service", () => {
         const result = await getUploadHistory();
 
         expect(api.get)
-            .toHaveBeenCalledWith("/files");
+            .toHaveBeenCalledWith(
+                "/files",
+                ownerHeaders
+            );
 
         expect(result).toEqual(files);
     });
 
-    it("should delete a file", async () => {
+    it("should delete a file with owner token", async () => {
         api.delete.mockResolvedValue({
-            data: { success: true }
+            status: 204,
+            data: ""
         });
 
         const result = await deleteFile(
@@ -302,12 +335,11 @@ describe("File API Service", () => {
 
         expect(api.delete)
             .toHaveBeenCalledWith(
-                "/files/test123"
+                "/files/test123",
+                ownerHeaders
             );
 
-        expect(result).toEqual({
-            success: true
-        });
+        expect(result).toBe("");
     });
 
     it("should propagate upload errors", async () => {
@@ -334,13 +366,27 @@ describe("File API Service", () => {
         ).rejects.toThrow("Network error");
     });
 
+    it("should propagate forbidden deletion errors", async () => {
+        const error = {
+            response: {
+                status: 403
+            }
+        };
+
+        api.delete.mockRejectedValue(error);
+
+        await expect(
+            deleteFile("test123")
+        ).rejects.toEqual(error);
+    });
+
     it("should encode special characters in file codes", async () => {
         api.get.mockResolvedValue({
             data: {}
         });
 
         api.delete.mockResolvedValue({
-            data: {}
+            data: ""
         });
 
         const code = "abc/123?test";
@@ -356,7 +402,7 @@ describe("File API Service", () => {
         expect(api.get)
             .toHaveBeenNthCalledWith(
                 1,
-                `/files/${encoded}/metadata`
+                `/files/${encoded}`
             );
 
         expect(api.get)
@@ -369,13 +415,14 @@ describe("File API Service", () => {
         expect(api.get)
             .toHaveBeenNthCalledWith(
                 3,
-                `/files/${encoded}`,
+                `/files/${encoded}/download`,
                 { responseType: "blob" }
             );
 
         expect(api.delete)
             .toHaveBeenCalledWith(
-                `/files/${encoded}`
+                `/files/${encoded}`,
+                ownerHeaders
             );
     });
 
