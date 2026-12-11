@@ -65,6 +65,16 @@ builder.Services.AddHostedService<ExpiredFileCleanupService>();
 
 var app = builder.Build();
 
+if (app.Configuration.GetValue<bool>("Database:MigrateOnStartup"))
+{
+    await using var scope = app.Services.CreateAsyncScope();
+
+    var database = scope.ServiceProvider
+        .GetRequiredService<cwContext>();
+
+    await database.Database.MigrateAsync();
+}
+
 // open swagger UI
 if (app.Environment.IsDevelopment())
 {
@@ -81,7 +91,11 @@ app.UseCors("AllowFrontend");
 
 app.UseRateLimiter();
 
-app.UseHttpsRedirection();
+if (!(app.Environment.IsDevelopment() &&
+      app.Configuration.GetValue<bool>("Hosting:AllowLocalHttp")))
+{
+    app.UseHttpsRedirection();
+}
 
 app.UseAuthorization();
 

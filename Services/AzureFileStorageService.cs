@@ -35,10 +35,13 @@ public sealed class AzureFileStorageService : IFileStorageService
             containerName);
 
         if (_container.Uri.Scheme != "https" &&
-            !string.Equals(
-                connectionString,
-                "UseDevelopmentStorage=true",
-                StringComparison.OrdinalIgnoreCase))
+            !(string.Equals(
+            connectionString,
+            "UseDevelopmentStorage=true",
+            StringComparison.OrdinalIgnoreCase)
+          || (env.EnvironmentName == "Development"
+              && _container.Uri.Host == "devstoreaccount1.blob.amd.test"
+              && _container.Uri.Port == 10000)))
         {
             throw new InvalidOperationException(
                 "Azure Storage requires HTTPS outside Azurite.");

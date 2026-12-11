@@ -27,4 +27,7 @@ RUN dotnet publish "./cw.csproj" -c $BUILD_CONFIGURATION -o /app/publish /p:UseA
 FROM base AS final
 WORKDIR /app
 COPY --from=publish /app/publish .
+USER root
+RUN mkdir -p /app/wwwroot/uploads && chown -R $APP_UID /app/wwwroot
+USER $APP_UID
 ENTRYPOINT ["dotnet", "cw.dll"]
