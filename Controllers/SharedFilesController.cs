@@ -7,6 +7,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Data.SqlClient;
 using cw.Models;
 using cw.DTOs;
+using cw.Services;
 
 namespace cw.Controllers
 {
@@ -20,16 +21,17 @@ namespace cw.Controllers
         private readonly PasswordHasher<SharedFile> _passwordHasher = new();
 
         private readonly cwContext _context;
-        private readonly IWebHostEnvironment _env;
+        private readonly IFileStorageService _storage;
         private readonly ILogger<SharedFilesController> _logger;
 
         public SharedFilesController(
             cwContext context,
             IWebHostEnvironment env,
-            ILogger<SharedFilesController> logger)
+            ILogger<SharedFilesController> logger,
+            IFileStorageService? storage = null)
         {
             _context = context;
-            _env = env;
+            _storage = storage ?? new LocalFileStorageService(env);
             _logger = logger;
         }
 
@@ -170,11 +172,7 @@ namespace cw.Controllers
             var isImage = detectedImageType != null;
             var extension = GetSafeExtension(originalFileName);
             var savedFileName = $"{Guid.NewGuid():N}{extension}";
-            var storagePath = $"uploads/{savedFileName}";
-            var fullPath = ResolveStoragePath(GetWebRootPath(), storagePath);
-            var uploadsFolder = Path.GetDirectoryName(fullPath)!;
-
-            Directory.CreateDirectory(uploadsFolder);
+            var storagePath = _storage.CreatePath(savedFileName);
 
             // Generate the code before writing the file so a code-generation failure
             // cannot leave an orphaned physical file.
@@ -182,16 +180,9 @@ namespace cw.Controllers
 
             try
             {
-                await using (var stream = new FileStream(
-                    fullPath,
-                    FileMode.CreateNew,
-                    FileAccess.Write,
-                    FileShare.None,
-                    bufferSize: 81920,
-                    options: FileOptions.Asynchronous))
+                await using (var input = file.OpenReadStream())
                 {
-                    await file.CopyToAsync(stream, HttpContext.RequestAborted);
-                    await stream.FlushAsync(HttpContext.RequestAborted);
+                    await _storage.SaveAsync(storagePath, input, HttpContext.RequestAborted);
                 }
 
                 var sharedFile = new SharedFile
@@ -228,7 +219,7 @@ namespace cw.Controllers
             {
                 // Roll back a partially written file or a file whose DB insert failed.
                 // If this cleanup also fails, log it for operational follow-up.
-                TryDeletePhysicalFile(fullPath, $"upload rollback for code {code}");
+                await TryDeleteStoredFileAsync(storagePath, code, "upload rollback", isOptional: false);
                 throw;
             }
         }
@@ -262,52 +253,32 @@ namespace cw.Controllers
                     });
             }
 
-            if (!TryResolveStoragePath(file.StoragePath, out var fullPath))
-            {
+            var stream = await OpenStoredFileAsync(file.StoragePath);
+            if (stream == null)
                 return NotFound();
-            }
 
             try
             {
-                _ = System.IO.File.GetAttributes(fullPath);
-            }
-            catch (FileNotFoundException)
-            {
-                return NotFound();
-            }
-            catch (DirectoryNotFoundException)
-            {
-                return NotFound();
-            }
+                var verifiedMimeType = await DetectImageMimeTypeAsync(
+                    stream, HttpContext.RequestAborted);
 
-            string? verifiedMimeType;
+                if (verifiedMimeType == null)
+                {
+                    await stream.DisposeAsync();
+                    return StatusCode(
+                        StatusCodes.Status415UnsupportedMediaType,
+                        new { message = "Unsupported image format." });
+                }
 
-            try
-            {
-                await using var input = System.IO.File.OpenRead(fullPath);
-
-                verifiedMimeType = await DetectImageMimeTypeAsync(
-                    input, HttpContext.RequestAborted);
+                stream.Position = 0;
+                Response.Headers["X-Content-Type-Options"] = "nosniff";
+                return File(stream, verifiedMimeType);
             }
-            catch (FileNotFoundException)
+            catch
             {
-                return NotFound();
+                await stream.DisposeAsync();
+                throw;
             }
-            catch (DirectoryNotFoundException)
-            {
-                return NotFound();
-            }
-
-            if (verifiedMimeType == null)
-            {
-                return StatusCode(
-                    StatusCodes.Status415UnsupportedMediaType,
-                    new { message = "Unsupported image format." });
-            }
-
-            Response.Headers["X-Content-Type-Options"] = "nosniff";
-
-            return PhysicalFile(fullPath, verifiedMimeType);
         }
 
         // GET /files/{code}/download - atomic download reservation.
@@ -333,31 +304,9 @@ namespace cw.Controllers
                     });
             }
 
-            if (!TryResolveStoragePath(file.StoragePath, out var fullPath))
-            {
+            var stream = await OpenStoredFileAsync(file.StoragePath);
+            if (stream == null)
                 return NotFound();
-            }
-
-            FileStream stream;
-
-            try
-            {
-                stream = new FileStream(
-                    fullPath,
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.Read | FileShare.Delete,
-                    bufferSize: 81920,
-                    options: FileOptions.Asynchronous);
-            }
-            catch (FileNotFoundException)
-            {
-                return NotFound();
-            }
-            catch (DirectoryNotFoundException)
-            {
-                return NotFound();
-            }
 
             try
             {
@@ -425,13 +374,13 @@ namespace cw.Controllers
             file.IsDeleted = true;
             await _context.SaveChangesAsync();
 
-            var originalDeleted = TryDeleteStoredFile(
+            var originalDeleted = await TryDeleteStoredFileAsync(
                 file.StoragePath,
                 file.Code,
                 "original file",
                 isOptional: false);
 
-            var thumbnailDeleted = TryDeleteStoredFile(
+            var thumbnailDeleted = await TryDeleteStoredFileAsync(
                 file.ThumbnailPath,
                 file.Code,
                 "thumbnail",
@@ -502,108 +451,33 @@ namespace cw.Controllers
         }
 
 
-        private string GetWebRootPath()
+        private async Task<Stream?> OpenStoredFileAsync(string storagePath)
         {
-            return _env.WebRootPath ?? Path.Combine(_env.ContentRootPath, "wwwroot");
-        }
-
-        private bool TryResolveStoragePath(string? relativePath, out string fullPath)
-        {
-            fullPath = string.Empty;
-
             try
             {
-                if (string.IsNullOrWhiteSpace(relativePath))
-                {
-                    throw new InvalidOperationException("Storage path is empty.");
-                }
-
-                fullPath = ResolveStoragePath(GetWebRootPath(), relativePath);
-                return true;
+                return await _storage.OpenReadAsync(storagePath, HttpContext.RequestAborted);
             }
-            catch (Exception ex)
+            catch (InvalidStoragePathException ex)
             {
-                _logger.LogError(ex, "Invalid or unsafe storage path encountered.");
-                return false;
+                _logger.LogWarning(ex, "Invalid or unsafe storage path encountered.");
+                return null;
             }
         }
 
-        private static string ResolveStoragePath(string webRootPath, string relativePath)
+        private async Task<bool> TryDeleteStoredFileAsync(
+            string? storagePath, string code, string resourceType, bool isOptional)
         {
-            if (string.IsNullOrWhiteSpace(relativePath) ||
-                Path.IsPathRooted(relativePath) ||
-                relativePath.Contains(':'))
-            {
-                throw new InvalidOperationException("Storage path must be a safe relative path.");
-            }
-
-            var segments = relativePath.Split(
-                new[] { '/', '\\' },
-                StringSplitOptions.RemoveEmptyEntries);
-
-            if (segments.Length < 2 ||
-                !string.Equals(segments[0], "uploads", StringComparison.Ordinal) ||
-                segments.Any(segment => segment is "." or ".."))
-            {
-                throw new InvalidOperationException("Storage path contains an invalid path segment.");
-            }
-
-            var root = Path.GetFullPath(webRootPath);
-            var candidate = Path.GetFullPath(Path.Combine(root, Path.Combine(segments)));
-            var relativeToRoot = Path.GetRelativePath(root, candidate);
-
-            if (relativeToRoot == ".." ||
-                relativeToRoot.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) ||
-                Path.IsPathRooted(relativeToRoot))
-            {
-                throw new InvalidOperationException("Storage path resolves outside the web root.");
-            }
-
-            return candidate;
-        }
-
-        private bool TryDeleteStoredFile(
-            string? relativePath,
-            string code,
-            string resourceType,
-            bool isOptional)
-        {
-            if (string.IsNullOrWhiteSpace(relativePath))
-            {
+            if (string.IsNullOrWhiteSpace(storagePath))
                 return isOptional;
-            }
 
-            if (!TryResolveStoragePath(relativePath, out var fullPath))
-            {
-                return false;
-            }
-
-            return TryDeletePhysicalFile(fullPath, $"{resourceType} for code {code}");
-        }
-
-        private bool TryDeletePhysicalFile(string fullPath, string description)
-        {
             try
             {
-                try
-                {
-                    _ = System.IO.File.GetAttributes(fullPath);
-                }
-                catch (FileNotFoundException)
-                {
-                    return true;
-                }
-                catch (DirectoryNotFoundException)
-                {
-                    return true;
-                }
-
-                System.IO.File.Delete(fullPath);
+                await _storage.DeleteAsync(storagePath, CancellationToken.None);
                 return true;
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Unable to delete {Description} at {Path}.", description, fullPath);
+                _logger.LogWarning(ex, "Unable to delete {ResourceType} for file {Code}.", resourceType, code);
                 return false;
             }
         }

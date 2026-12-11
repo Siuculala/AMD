@@ -8,15 +8,18 @@ namespace cw.Services
         private readonly IServiceScopeFactory _scopeFactory;
         private readonly ILogger<ExpiredFileCleanupService> _logger;
         private readonly IWebHostEnvironment _env;
+        private readonly IFileStorageService _storage;
 
         public ExpiredFileCleanupService(
             IServiceScopeFactory scopeFactory,
             ILogger<ExpiredFileCleanupService> logger,
-            IWebHostEnvironment env)
+            IWebHostEnvironment env,
+            IFileStorageService? storage = null)
         {
             _scopeFactory = scopeFactory;
             _logger = logger;
             _env = env;
+            _storage = storage ?? new LocalFileStorageService(env);
         }
 
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -103,19 +106,11 @@ namespace cw.Services
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                var originalDeleted = TryDeleteStoredFile(
-                    file.StoragePath,
-                    file.Id,
-                    "original file",
-                    isOptional: false,
-                    out var originalRemovedNow);
+                var (originalDeleted, originalRemovedNow) = await TryDeleteStoredFileAsync(
+                    file.StoragePath, file.Id, "original file", false, cancellationToken);
 
-                var thumbnailDeleted = TryDeleteStoredFile(
-                    file.ThumbnailPath,
-                    file.Id,
-                    "thumbnail",
-                    isOptional: true,
-                    out var thumbnailRemovedNow);
+                var (thumbnailDeleted, thumbnailRemovedNow) = await TryDeleteStoredFileAsync(
+                    file.ThumbnailPath, file.Id, "thumbnail", true, cancellationToken);
 
                 if (originalDeleted && thumbnailDeleted)
                 {
@@ -147,97 +142,33 @@ namespace cw.Services
             }
         }
 
-        private bool TryDeleteStoredFile(
-            string? relativePath,
-            int fileId,
-            string resourceType,
-            bool isOptional,
-            out bool removedNow)
+        private async Task<(bool Success, bool RemovedNow)> TryDeleteStoredFileAsync(
+            string? storagePath, int fileId, string resourceType, bool isOptional,
+            CancellationToken cancellationToken)
         {
-            removedNow = false;
-
-            if (string.IsNullOrWhiteSpace(relativePath))
+            if (string.IsNullOrWhiteSpace(storagePath))
             {
-                if (isOptional)
-                {
-                    return true;
-                }
-
-                _logger.LogWarning(
-                    "File record {FileId} has an empty storage path; physical cleanup cannot be completed.",
-                    fileId);
-                return false;
+                if (!isOptional)
+                    _logger.LogWarning("File record {FileId} has an empty storage path.", fileId);
+                return (isOptional, false);
             }
 
             try
             {
-                var fullPath = ResolveStoragePath(GetWebRootPath(), relativePath);
-
-                try
-                {
-                    _ = File.GetAttributes(fullPath);
-                }
-                catch (FileNotFoundException)
-                {
-                    return true;
-                }
-                catch (DirectoryNotFoundException)
-                {
-                    return true;
-                }
-
-                File.Delete(fullPath);
-                removedNow = true;
-                return true;
+                var removed = await _storage.DeleteAsync(storagePath, cancellationToken);
+                return (true, removed);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(
-                    ex,
+                _logger.LogWarning(ex,
                     "Unable to delete {ResourceType} for file record {FileId}. Cleanup will be retried.",
-                    resourceType,
-                    fileId);
-                return false;
+                    resourceType, fileId);
+                return (false, false);
             }
-        }
-
-        private string GetWebRootPath()
-        {
-            return _env.WebRootPath ?? Path.Combine(_env.ContentRootPath, "wwwroot");
-        }
-
-        private static string ResolveStoragePath(string webRootPath, string relativePath)
-        {
-            if (string.IsNullOrWhiteSpace(relativePath) ||
-                Path.IsPathRooted(relativePath) ||
-                relativePath.Contains(':'))
-            {
-                throw new InvalidOperationException("Storage path must be a safe relative path.");
-            }
-
-            var segments = relativePath.Split(
-                new[] { '/', '\\' },
-                StringSplitOptions.RemoveEmptyEntries);
-
-            if (segments.Length < 2 ||
-                !string.Equals(segments[0], "uploads", StringComparison.Ordinal) ||
-                segments.Any(segment => segment is "." or ".."))
-            {
-                throw new InvalidOperationException("Storage path contains an invalid path segment.");
-            }
-
-            var root = Path.GetFullPath(webRootPath);
-            var candidate = Path.GetFullPath(Path.Combine(root, Path.Combine(segments)));
-            var relativeToRoot = Path.GetRelativePath(root, candidate);
-
-            if (relativeToRoot == ".." ||
-                relativeToRoot.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) ||
-                Path.IsPathRooted(relativeToRoot))
-            {
-                throw new InvalidOperationException("Storage path resolves outside the web root.");
-            }
-
-            return candidate;
         }
     }
 }
