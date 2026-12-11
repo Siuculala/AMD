@@ -41,9 +41,39 @@ builder.Services.AddRateLimiter(options =>
 
 builder.Services.AddControllers();
 builder.Services.AddOpenApi();
+builder.Services.AddSingleton<IFileStorageService>(services =>
+{
+    var configuration =
+        services.GetRequiredService<IConfiguration>();
+
+    var environment =
+        services.GetRequiredService<IWebHostEnvironment>();
+
+    var provider =
+        configuration["Storage:Provider"] ?? "Local";
+
+    return provider.ToLowerInvariant() switch
+    {
+        "local" => new LocalFileStorageService(environment),
+        "azure" => new AzureFileStorageService(
+            environment, configuration),
+        _ => throw new InvalidOperationException(
+            $"Unsupported storage provider: {provider}")
+    };
+});
 builder.Services.AddHostedService<ExpiredFileCleanupService>();
 
 var app = builder.Build();
+
+if (app.Configuration.GetValue<bool>("Database:MigrateOnStartup"))
+{
+    await using var scope = app.Services.CreateAsyncScope();
+
+    var database = scope.ServiceProvider
+        .GetRequiredService<cwContext>();
+
+    await database.Database.MigrateAsync();
+}
 
 // open swagger UI
 if (app.Environment.IsDevelopment())
@@ -61,10 +91,16 @@ app.UseCors("AllowFrontend");
 
 app.UseRateLimiter();
 
-app.UseHttpsRedirection();
+if (!(app.Environment.IsDevelopment() &&
+      app.Configuration.GetValue<bool>("Hosting:AllowLocalHttp")))
+{
+    app.UseHttpsRedirection();
+}
 
 app.UseAuthorization();
 
 app.MapControllers();
 
 app.Run();
+
+public partial class Program { }
