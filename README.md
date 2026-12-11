@@ -1,162 +1,361 @@
 ﻿# File & Image Sharing Service
 
-AMD201 Group Assignment — Greenwich Vietnam, Hanoi.
+AMD201 - Advanced Microservices Deployment
+Group 03 | Greenwich Vietnam, Hanoi
 
-A file sharing service where users upload a file, receive a short shareable
-link, and optionally set an expiry time or a download limit. Images can be
-previewed in the browser; other file types are downloaded. Expired files are
-removed automatically by a scheduled background service.
+## Live Application
 
-## Tech stack
+- Website: https://amd-frontend-production-33789afd.up.railway.app
+- Backend API: https://amd-backend-production-8bfb11ed.up.railway.app
+- Health Check: https://amd-backend-production-8bfb11ed.up.railway.app/health
+- Repository: https://github.com/Siuculala/AMD
+
+## Project Overview
+
+A cloud-deployed file and image sharing application that allows users to
+upload files, generate short shareable links, preview supported images,
+download files and manage their upload history.
+
+The application separates file metadata from binary storage and supports
+multiple database and storage providers across development, testing
+and production environments.
+
+## Features
+
+- Drag-and-drop upload and file picker
+- Support for files up to 10 MiB
+- Real-time upload progress
+- Automatically generated short sharing links
+- Automatic clipboard copying
+- Browser-based image preview
+- File download
+- Configurable expiry time
+- Configurable download limits
+- Password-protected files
+- Browser-specific upload history
+- Owner-authorized file deletion
+- Automatic cleanup of expired files
+- Cloud object storage with temporary signed URLs
+- Responsive single-page application
+
+## Technology Stack
 
 | Layer | Technology |
 |---|---|
+| Frontend | React, Vite, React Router, Axios |
+| Web Server | Nginx |
 | Backend | ASP.NET Core 10 Web API |
-| Database | SQL Server (LocalDB for development) |
 | ORM | Entity Framework Core 10 |
-| Container | Docker (multi-stage build) |
+| Development Database | SQL Server / LocalDB |
+| Production Database | Supabase PostgreSQL |
+| Development Storage | Local disk / Azurite |
+| Production Storage | Supabase S3-compatible Storage |
+| Backend Testing | xUnit |
+| Frontend Testing | Vitest |
+| Static Analysis | ESLint |
+| Containerization | Docker and Docker Compose |
+| Container Registry | Docker Hub |
+| CI/CD | GitHub Actions |
+| Cloud Hosting | Railway |
 
-## Architecture
+## System Architecture
 
+```mermaid
+flowchart TD
+    U[User Browser] -->|HTTPS| F[React SPA / Nginx]
+    F -->|REST API| B[ASP.NET Core Web API]
+    B --> D[(Supabase PostgreSQL)]
+    B --> S[Supabase S3 Object Storage]
+    B --> C[Background Cleanup Service]
+    C --> D
+    C --> S
 ```
-Client (SPA)  →  ASP.NET Core Web API  →  EF Core  →  SQL Server
-                          ↓
-                  Local disk storage (wwwroot/uploads)
-                          ↑
-            ExpiredFileCleanupService (BackgroundService)
-```
 
-The API exposes REST endpoints under `/files`. Entity Framework Core maps the
-`SharedFile` entity to the `Files` table. File metadata is stored in the
-database; the file bytes themselves are stored on disk and referenced by
-`StoragePath`.
+The frontend communicates with the backend through a same-origin
+Nginx reverse proxy. PostgreSQL stores file metadata, ownership
+information and access restrictions. Binary file content is stored
+separately in a private cloud storage bucket.
 
-A hosted background service runs on a timer, finds records that are past their
-expiry date or have reached their download limit, deletes the physical file,
-and marks the record as deleted.
+## REST API
 
-## Prerequisites
+| Method | Endpoint | Purpose |
+|---|---|---|
+| GET | /health | Service health check |
+| POST | /files | Upload a file |
+| POST | /files/upload | Upload a file |
+| GET | /files | Retrieve the current owner's upload history |
+| GET | /files/{code} | Retrieve file metadata |
+| GET | /files/{code}/preview | Preview a supported image |
+| GET | /files/{code}/download | Download a file |
+| DELETE | /files/{code} | Delete an owned file |
 
-- .NET 10 SDK
-- Visual Studio 2026 with workloads:
-  - ASP.NET and web development
-  - Data storage and processing (provides SQL Server LocalDB)
+Uploads use multipart/form-data.
 
-## Getting started
+The API supports optional expiry times, maximum download counts
+and file passwords.
+
+Ownership-sensitive operations use the X-Owner-Token header.
+Password-protected file access uses the X-File-Password header.
+
+Invalid, expired, deleted or exhausted sharing links are handled
+by the API without exposing internal storage paths or credentials.
+
+## Database Design
+
+The Files table stores:
+
+- Unique short sharing code
+- Original file name and MIME type
+- File size and storage reference
+- Image classification
+- Creation and expiry timestamps
+- Maximum and current download counts
+- Owner token
+- Password hash
+- Soft-delete status
+
+SQL Server and PostgreSQL use separate EF Core migrations.
+Production PostgreSQL migrations run during application startup.
+
+Demonstration seed records are excluded from the production
+PostgreSQL database.
+
+## Storage Architecture
+
+The backend supports interchangeable storage implementations:
+
+| Provider | Purpose |
+|---|---|
+| Local | Local development and basic storage |
+| Azure | Azure Blob-compatible storage, tested with Azurite |
+| S3 | Production Supabase object storage |
+
+The production storage bucket is private.
+
+Temporary signed URLs are generated and consumed by the backend,
+rather than being exposed directly to users. This allows the API
+to enforce password protection, expiry and download restrictions
+before transferring file content.
+
+## Security and Design Decisions
+
+- Random short codes instead of sequential public identifiers
+- Unique database constraints on sharing codes
+- File size validation
+- File signature checks for supported image formats
+- Safe storage object names
+- Hashed file passwords
+- Owner-token validation for history and deletion
+- Rate limiting for download and preview requests
+- Atomic download-count updates
+- Private cloud object storage
+- HTTPS communication
+- PostgreSQL TLS certificate verification
+- Environment-based configuration
+- No production credentials committed to the repository
+
+The service uses capability-based sharing links rather than
+registered user accounts. Upload history is associated with
+a token stored in the user's browser.
+
+Soft deletion prevents further access while allowing the
+cleanup service to manage physical file removal.
+
+## Local Development with Docker
+
+### Prerequisites
+
+- Git
+- Docker Desktop
+- Docker Compose
+
+Clone the repository:
 
 ```bash
 git clone https://github.com/Siuculala/AMD.git
+cd AMD
 ```
 
-1. Open `cw.slnx` in Visual Studio
-2. Open **Tools → NuGet Package Manager → Package Manager Console**
-3. Run: `Update-Database`
-4. Press **F5**
-5. Open `https://localhost:7162/files` — it should return three records
+Create a local .env file in the repository root:
 
-The port may differ on your machine. Check the `Now listening on:` line in the
-console window.
+```dotenv
+MSSQL_SA_PASSWORD=YOUR_STRONG_LOCAL_PASSWORD
+```
 
-## API endpoints
+Replace the placeholder with a strong SQL Server password.
+Do not commit the .env file.
 
-| Method | Route | Description | Status codes |
-|---|---|---|---|
-| GET | `/files` | List all non-deleted files | 200 |
-| GET | `/files/{code}` | Get one file by its short code | 200, 404 |
-| POST | `/files` | Create a file record | 201, 409 |
-| DELETE | `/files/{code}` | Soft-delete a file | 204, 404 |
+Start all services:
 
-Expired files and files that have reached their download limit return **404**,
-the same as a file that does not exist. This is intentional — it prevents
-callers from discovering which codes were previously valid.
+```bash
+docker compose up -d --build
+```
 
-`POST` returns **409 Conflict** when the `Code` already exists.
+Open:
 
-## Database schema
+http://localhost:8080
 
-Table `Files`:
+Inspect container status:
 
-| Column | Type | Notes |
-|---|---|---|
-| Id | int | Primary key, identity |
-| Code | nvarchar(12) | **Unique index** — the public identifier used in URLs |
-| OriginalFileName | nvarchar(255) | Name as uploaded by the user |
-| MimeType | nvarchar(100) | Determines preview vs download |
-| SizeBytes | bigint | |
-| StoragePath | nvarchar(500) | Path to the stored file |
-| IsImage | bit | |
-| CreatedAt | datetime2 | Set by the server, not the client |
-| ExpiresAt | datetime2 | NULL = never expires. **Indexed** |
-| MaxDownloads | int | NULL = unlimited |
-| DownloadCount | int | Default 0 |
-| OwnerToken | nvarchar(100) | Browser token for the upload history page |
-| PasswordHash | nvarchar(255) | Reserved for password-protected files |
-| ThumbnailPath | nvarchar(500) | Reserved for generated thumbnails |
-| Width, Height | int | Reserved for image metadata |
-| IsDeleted | bit | Soft delete |
+```bash
+docker compose ps
+```
 
-### Design decisions
+View service logs:
 
-- **`Code` is the public identifier, not `Id`.** Sequential integer IDs in URLs
-  would let anyone enumerate every file and reveal how many records exist.
-- **Unique index on `Code`.** Every lookup filters on this column, and the
-  constraint guarantees no two files can share a code.
-- **Index on `ExpiresAt`.** The cleanup service filters on this column on every
-  run; without the index it would scan the whole table.
-- **Soft delete instead of `DELETE`.** Records can be recovered, and deleting a
-  row that another part of the system still references is avoided.
+```bash
+docker compose logs -f
+```
 
-## Seed data
+Stop the application:
 
-Three records are seeded by the `SeedDemoData` migration, chosen to cover each
-branch of the retrieval logic:
+```bash
+docker compose down
+```
 
-| Code | State | `GET /files/{code}` |
-|---|---|---|
-| `demo01` | Valid, no expiry | 200 |
-| `demo02` | Expired | 404 |
-| `demo03` | Download limit reached (5/5) | 404 |
+SQL Server and Azurite data are persisted using Docker volumes.
 
-The physical files do not exist on disk — only the metadata is seeded.
+## Automated Testing
 
-## Background service
+The project contains 174 automated tests in the verified
+test baseline.
 
-`Services/ExpiredFileCleanupService.cs` runs on a timer: every minute in
-Development, every 24 hours otherwise. On each run it deletes the physical file
-and sets `IsDeleted` for every record that has expired or hit its download
-limit.
+| Test Category | Tests |
+|---|---:|
+| Backend Unit Tests | 18 |
+| Backend API Integration Tests | 9 |
+| Azurite Integration Tests | 3 |
+| Frontend Automated Tests | 144 |
+| Total | 174 |
 
-Because `BackgroundService` is registered as a singleton and `DbContext` is
-scoped, the service resolves the context through `IServiceScopeFactory` on each
-run rather than injecting it directly.
+The tests cover file handling, validation, sharing links,
+access restrictions, API behavior, storage operations
+and frontend interactions.
 
-## Testing the API
+Run backend tests:
 
-`cw.http` contains seven requests covering every status code. Open it in Visual
-Studio and click **Send request** above each block.
+```bash
+dotnet test cw.slnx -c Release
+```
 
-| Request | Expected |
+The Azurite integration tests additionally require a running
+Azurite instance and RUN_AZURE_STORAGE_TESTS=1.
+
+Run frontend checks:
+
+```bash
+cd FileSharing.Client
+npm ci
+npm run lint
+npx vitest run
+npm run build
+```
+
+Production PostgreSQL and Supabase S3 have also been tested
+manually. These checks are separate from the automated test count.
+
+## CI/CD Pipeline
+
+```mermaid
+flowchart TD
+    A[Pull Request / Push to master] --> B[GitHub Actions]
+    B --> C[Backend Build and Tests]
+    B --> D[Frontend Lint, Tests and Build]
+    C --> E[Docker Image Build]
+    D --> E
+    E --> F[Docker Hub - master only]
+    F --> G[Railway Image Auto Updates]
+    G --> H[Production Application]
+```
+
+The workflow is defined in:
+
+.github/workflows/ci-cd.yml
+
+Pull requests trigger automated validation and Docker builds.
+
+Successful builds on master publish two Docker images:
+
+- khoa546204/amd-backend:latest
+- khoa546204/amd-frontend:latest
+
+Images are additionally tagged with the corresponding Git commit SHA.
+
+Railway is configured to monitor the latest tags and automatically
+redeploy services when a new image digest is detected.
+
+Registry update detection is periodic and is not guaranteed
+to occur immediately after a GitHub push.
+
+## Production Deployment
+
+| Component | Platform |
 |---|---|
-| `GET /files` | 200, three records |
-| `GET /files/demo01` | 200 |
-| `GET /files/demo02` | 404 (expired) |
-| `GET /files/demo03` | 404 (download limit) |
-| `POST /files` with a new code | 201 |
-| `POST /files` with `demo01` | 409 |
-| `DELETE /files/test99` | 204 |
+| Frontend Container | Railway |
+| Backend Container | Railway |
+| Relational Database | Supabase PostgreSQL |
+| Object Storage | Supabase S3 |
+| Container Registry | Docker Hub |
 
-## Team
+Production credentials and connection settings are configured
+through Railway environment variables.
 
-| Member | Responsibility |
+Database passwords, storage credentials and registry tokens
+must not be included in source control.
+
+The production backend uses a health-check endpoint at /health.
+
+## Background Cleanup
+
+The ExpiredFileCleanupService periodically processes expired
+files and files that have reached their download limits.
+
+The cleanup interval is one minute in Development and
+24 hours in Production.
+
+Physical file cleanup depends on the application remaining
+active. Logical access restrictions are enforced independently
+by the API.
+
+## Project Structure
+
+```text
+AMD/
+├── Controllers/
+├── DTO/
+├── Data/
+├── Models/
+├── Migrations/
+├── Services/
+├── FileSharing.Client/
+├── docs/
+├── .github/workflows/
+├── Dockerfile
+├── docker-compose.yml
+├── cw.csproj
+├── cw.slnx
+└── README.md
+```
+
+## Team and Contributions
+
+| Member | Contribution |
 |---|---|
-| Nguyễn Danh Hùng | Models, DbContext, migrations, seed data, cleanup service |
-| Lê Minh Nhật | |
-| Phaothep Banthao | |
-| Lê Gia Khoa | |
+| Nguyen Danh Hung | Database design, data models, EF Core, initial migrations and repository coordination |
+| Phaothep Banthao | Initial RESTful API implementation |
+| Le Gia Khoa | Frontend development, backend integration and enhancement, security features, automated testing, cloud storage, PostgreSQL integration, Docker, CI/CD and production deployment |
+| Le Minh Nhat | Contribution and membership status pending confirmation |
 
-## Working conventions
+## Deployment Limitations
 
-- Do not edit `Models/`, `Data/` or `Migrations/` directly — contact the owner
-  of the data layer first, since changes there affect everyone.
-- Run `git pull` and `Update-Database` after any migration is pushed.
-- Migration names must not contain hyphens.
+- Maximum supported file size: 10 MiB.
+- Upload history is associated with the current browser token.
+- Railway hosting availability depends on the active plan and credits.
+- Automatic image updates depend on registry polling.
+- Production end-to-end validation and automatic redeployment
+  verification should be completed before the final demonstration.
+
+## Academic Project
+
+Developed for the AMD201 Advanced Microservices Deployment
+group assignment at Greenwich Vietnam.
