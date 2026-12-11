@@ -14,6 +14,8 @@ ENV VITE_API_BASE_URL=${VITE_API_BASE_URL}
 RUN npm run build
 
 FROM nginx:alpine
+RUN apk add --no-cache ca-certificates
+ENV PROXY_SSL_VERIFY=off
 
 ENV API_UPSTREAM=https://host.docker.internal:7162
 

@@ -1,8 +1,17 @@
 using Microsoft.EntityFrameworkCore;
 using cw.Models;
 
-public class cwContext(DbContextOptions<cwContext> options) : DbContext(options)
+public class cwContext : DbContext
 {
+    public cwContext(DbContextOptions<cwContext> options)
+        : base(options)
+    {
+    }
+
+    protected cwContext(DbContextOptions options)
+        : base(options)
+    {
+    }
     public DbSet<SharedFile> SharedFile { get; set; } = default!;
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
@@ -18,6 +27,8 @@ public class cwContext(DbContextOptions<cwContext> options) : DbContext(options)
         file.Property(f => f.IsDeleted).HasDefaultValue(false);
 
         // Dữ liệu mẫu: ba trạng thái khác nhau để test được mọi nhánh logic
+        if (this is PostgresCwContext) return;
+
         file.HasData(
             // 1. Ảnh bình thường, còn hạn, không giới hạn lượt tải
             new SharedFile

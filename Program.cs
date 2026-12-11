@@ -8,7 +8,28 @@ var builder = WebApplication.CreateBuilder(args);
 var connectionString = builder.Configuration.GetConnectionString("cwContext")
     ?? throw new InvalidOperationException("Connection string 'cwContext' not found.");
 
-builder.Services.AddDbContext<cwContext>(options => options.UseSqlServer(connectionString));
+var databaseProvider =
+    builder.Configuration["Database:Provider"] ?? "SqlServer";
+
+switch (databaseProvider.ToLowerInvariant())
+{
+    case "sqlserver":
+        builder.Services.AddDbContext<cwContext>(
+            options => options.UseSqlServer(connectionString));
+        break;
+
+    case "postgresql":
+        builder.Services.AddDbContext<PostgresCwContext>(
+            options => options.UseNpgsql(connectionString));
+
+        builder.Services.AddScoped<cwContext>(services =>
+            services.GetRequiredService<PostgresCwContext>());
+        break;
+
+    default:
+        throw new InvalidOperationException(
+            $"Unsupported database provider: {databaseProvider}");
+}
 
 // 1. rules CORS allow web to React (localhost:5173) get in
 builder.Services.AddCors(options =>
@@ -57,6 +78,7 @@ builder.Services.AddSingleton<IFileStorageService>(services =>
         "local" => new LocalFileStorageService(environment),
         "azure" => new AzureFileStorageService(
             environment, configuration),
+        "s3" => new S3FileStorageService(configuration),
         _ => throw new InvalidOperationException(
             $"Unsupported storage provider: {provider}")
     };
@@ -91,13 +113,16 @@ app.UseCors("AllowFrontend");
 
 app.UseRateLimiter();
 
-if (!(app.Environment.IsDevelopment() &&
+if (!app.Configuration.GetValue<bool>("Hosting:ExternalHttps") &&
+    !(app.Environment.IsDevelopment() &&
       app.Configuration.GetValue<bool>("Hosting:AllowLocalHttp")))
 {
     app.UseHttpsRedirection();
 }
 
 app.UseAuthorization();
+
+app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 
 app.MapControllers();
 
