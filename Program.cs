@@ -41,7 +41,26 @@ builder.Services.AddRateLimiter(options =>
 
 builder.Services.AddControllers();
 builder.Services.AddOpenApi();
-builder.Services.AddSingleton<IFileStorageService, LocalFileStorageService>();
+builder.Services.AddSingleton<IFileStorageService>(services =>
+{
+    var configuration =
+        services.GetRequiredService<IConfiguration>();
+
+    var environment =
+        services.GetRequiredService<IWebHostEnvironment>();
+
+    var provider =
+        configuration["Storage:Provider"] ?? "Local";
+
+    return provider.ToLowerInvariant() switch
+    {
+        "local" => new LocalFileStorageService(environment),
+        "azure" => new AzureFileStorageService(
+            environment, configuration),
+        _ => throw new InvalidOperationException(
+            $"Unsupported storage provider: {provider}")
+    };
+});
 builder.Services.AddHostedService<ExpiredFileCleanupService>();
 
 var app = builder.Build();
